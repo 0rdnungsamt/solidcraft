@@ -814,3 +814,31 @@ fn the_ground_shadow_follows_a_preview_of_the_evaluated_design() {
     let width: f64 = casts.iter().map(|b| b.size().x).sum();
     assert!((width - 15.0).abs() < 1e-6, "the pieces left, without the slot: {casts:?}");
 }
+
+/// A joint's dialog shows the part where the joint puts it, and the shadow lies there too, as OK
+/// leaves it.
+#[test]
+fn the_ground_shadow_follows_a_joint_preview() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.ui.ground_shadow = true;
+    h.app.preferences.ground_shadow_style = crate::prefs::GroundShadowStyle::Ellipse;
+    crate::test_support::grounded_boxes(&[("A", 0), ("B", 60)], |id, p| h.app.run(id, p).unwrap());
+    h.settle();
+    let middles = |app: &SolveApp| shadow_ellipses(app).iter().map(|e| e[0][0].round()).collect::<Vec<f32>>();
+    assert_eq!(middles(&h.app), [10.0, 70.0]);
+    h.app.start("joint.create");
+    let mut d = h.app.dialog.take().unwrap();
+    for p in [Vec3::new(10.0, 10.0, 10.0), Vec3::new(70.0, 10.0, 0.0)] {
+        d.pick(&h.app.session, crate::dialogs::face_sel(&h.app.session, p).unwrap());
+    }
+    d.preview_enabled = true;
+    h.app.dialog = Some(d);
+    h.settle();
+    assert!(h.app.preview.active, "a joint preview is shown");
+    assert_eq!(middles(&h.app), [10.0], "B stands on A, and nothing is left where it was");
+    let shown = shadow_ellipses(&h.app);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none() && !h.app.preview.active);
+    assert!(same_shadow(&shown, &shadow_ellipses(&h.app)), "OK leaves the shadow the preview showed");
+}
