@@ -35,6 +35,7 @@ fn old_trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         return Ok(out);
     }
     let model_edit = !s.sheet_sketching();
+    let live_driven = super::super::sketch::measured_now(s);
     let ((trimmed, removed, skipped), info) = edit(s, p, cmd, false, |sk, doc| {
         let mut trimmed: Vec<TrimOutcome> = Vec::new();
         let mut removed: Vec<Vec<[f64; 2]>> = Vec::new();
@@ -47,7 +48,7 @@ fn old_trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
             let before = sk.clone();
             let id: Vec<String> = sk.curves.get(ci).map(|c| c.id.clone()).into_iter().collect();
             let cut = super::super::sketch_group::refuse_members(sk, &id, cmd)
-                .and_then(|()| release_trim_offsets(sk, &mut super::TrimDoc::Edit(doc, None), ci, q, cmd))
+                .and_then(|()| release_trim_offsets(sk, &mut super::TrimDoc::Edit(doc, None), live_driven.as_ref(), ci, q, cmd))
                 .and_then(|released| {
                     let ci = detach_linked(sk, ci, cmd)?;
                     let follows = sk.curves.get(ci).and_then(|c| c.cut_from.clone());
