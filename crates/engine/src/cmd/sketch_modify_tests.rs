@@ -2853,6 +2853,130 @@ fn a_fillet_lets_a_point_go_by_the_values_its_own_solve_uses() {
     }
 }
 
+/// A block 30 wide whose edge a second sketch measures as `run`, then dragged to 28 wide: the
+/// design still stores 30 for `run`, and the model measures 28. A third sketch, left open, has the
+/// line `f1` with an offset 1 away from it, and a roof: its base `t1` is `run` long and its two
+/// rafters are 14.5, so it closes at 28 and not at 30. Gives the block's sketch, the third sketch,
+/// the offset's curve and dimension, and the dimensions of the roof.
+fn a_roof_on_a_measured_base(s: &mut Session) -> (u64, u64, String, String, Vec<String>) {
+    let block = s.active_sketch.unwrap();
+    let base = json!({"points": [[0, 0], [30, 0], [30, 20], [0, 20]], "closed": true, "ids": ["b1", "b2", "b3", "b4"]});
+    run(s, "sketch.line", base);
+    run(s, "sketch.constraint.horizontal", json!({"line": "b1"}));
+    run(s, "sketch.constraint.vertical", json!({"line": "b2"}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": block, "distance": 5}));
+    run(s, "sketch.create", json!({"plane": "XY"}));
+    let measuring = s.active_sketch.unwrap();
+    run(s, "sketch.dimension", json!({"entities": [{"edge": [15, 0, 0]}], "driven": true, "name": "run"}));
+    run(s, "sketch.finish", json!({}));
+    widen_block(s, block, 28.0);
+    let kept = s.doc.sketch(measuring).unwrap().driven_dimensions()[0].2.unwrap();
+    let live = s.model.state().driven_params()["run"].v;
+    assert!(close(kept, 30.0) && close(live, 28.0), "stored {kept}, live {live}");
+    run(s, "sketch.create", json!({"plane": "XY"}));
+    let roof = s.active_sketch.unwrap();
+    run(s, "sketch.line", json!({"points": [[80, 0], [90, 0]], "ids": ["f1"]}));
+    let copy = run(s, "sketch.offset", json!({"curves": ["f1"], "distance": 1}));
+    let apex = 40.0 + (14.5_f64 * 14.5 - 14.0 * 14.0).sqrt();
+    run(s, "sketch.line", json!({"points": [[0, 40], [28, 40], [14, apex]], "closed": true, "ids": ["t1", "t2", "t3"]}));
+    run(s, "sketch.constraint.horizontal", json!({"line": "t1"}));
+    run(s, "sketch.constraint.fix", json!({"entities": ["t1.start"]}));
+    let mut dimensions = Vec::new();
+    for (line, value) in [("t2", json!(14.5)), ("t3", json!(14.5)), ("t1", json!("run"))] {
+        let made = run(s, "sketch.dimension", json!({"entities": [line], "value": value}));
+        assert_eq!(made["sketch"]["solved"], true, "{line}: {made}");
+        dimensions.extend(ids(&made["created"]["dimensions"]));
+    }
+    assert_eq!(dimensions.len(), 3, "{dimensions:?}");
+    (block, roof, ids(&copy["curves"])[0].clone(), ids(&copy["created"]["dimensions"])[0].clone(), dimensions)
+}
+
+/// Drag the block of [`a_roof_on_a_measured_base`] to `width` in its own sketch, and finish it.
+fn widen_block(s: &mut Session, block: u64, width: f64) {
+    run(s, "sketch.edit", json!({"sketch": block}));
+    run(s, "sketch.move_point", json!({"point": "b2.start", "to": [width, 0]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// Offset, Extend, Break Offset, Trim, Delete and Auto Constrain refused a sketch that solves, as
+/// conflicting: they checked it with the length `run` had when the design was stored, not the one
+/// it measures now (#4583). A drag solved with that length too, and releasing a fixed point placed
+/// at x = `run` moved it there. f1's offset 2 away runs from x = 80 to 90 at y = 2 or -2, the line
+/// extended to the wall ends at (95, 20), and the released point stays at x = 28.
+#[test]
+fn sketch_edits_solve_with_what_the_model_measures_now() {
+    for case in ["offset", "extend", "break", "trim", "delete", "auto", "drag", "live drag", "release"] {
+        let mut s = new_sketch();
+        let (_, _, copy, copy_dimension, _) = a_roof_on_a_measured_base(&mut s);
+        let reply = match case {
+            "offset" => run(&mut s, "sketch.offset", json!({"curves": ["f1"], "distance": 2})),
+            "extend" => {
+                run(&mut s, "sketch.line", json!({"points": [[80, 20], [85, 20]], "ids": ["e1"]}));
+                run(&mut s, "sketch.line", json!({"points": [[95, 10], [95, 30]], "ids": ["wall"]}));
+                run(&mut s, "sketch.extend", json!({"curve": "e1", "at": [85, 20]}))
+            }
+            "break" => run(&mut s, "sketch.offset.break", json!({"curve": copy})),
+            "trim" => run(&mut s, "sketch.trim", json!({"curve": "f1", "at": [85, 0]})),
+            "delete" => run(&mut s, "sketch.delete", json!({"entities": [copy_dimension]})),
+            "auto" => run(&mut s, "sketch.auto_constrain", json!({})),
+            "release" => {
+                run(&mut s, "sketch.point", json!({"point": ["run", "2"], "id": "held"}));
+                run(&mut s, "sketch.constraint.fix", json!({"entities": ["held"], "fixed": false}))
+            }
+            _ => {
+                let drag = json!({"entity": "f1", "from": [85, 0], "to": [85, 3], "live": case == "live drag"});
+                let moved = run(&mut s, "sketch.drag", drag);
+                assert!(close(moved["reached"].as_f64().unwrap(), 1.0), "{case}: {moved}");
+                moved
+            }
+        };
+        assert_eq!(reply["sketch"]["solved"], true, "{case}: {reply}");
+        let sk = sketch(&s);
+        let at = |point: &str| sk.point(sk.resolve_point(point).unwrap()).unwrap();
+        assert!(close(at("t1.start").dist(at("t1.end")), 28.0), "{case}: {:?} {:?}", at("t1.start"), at("t1.end"));
+        if case == "offset" {
+            let made = ids(&reply["curves"]);
+            let mut ends = [at(&format!("{}.start", made[0])), at(&format!("{}.end", made[0]))];
+            ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+            assert!(close(ends[0].x, 80.0) && close(ends[1].x, 90.0) && ends.iter().all(|e| close(e.y.abs(), 2.0)), "{ends:?}");
+        }
+        if case == "extend" {
+            assert!(at("e1.end").dist(Vec2::new(95.0, 20.0)) < 1e-6, "{:?}", at("e1.end"));
+        }
+        if case == "release" {
+            assert!(at("held").dist(Vec2::new(28.0, 2.0)) < 1e-6, "{:?}", at("held"));
+        }
+    }
+}
+
+/// With the block 32 wide the roof cannot close (14.5 + 14.5 = 29), so the sketch does conflict.
+/// Each command that needs it solved says which constraints to change, the roof's three
+/// dimensions among them, and leaves the sketch as it was (#4583).
+#[test]
+fn offset_tools_name_the_constraints_that_do_not_solve() {
+    let mut s = new_sketch();
+    let (block, roof, copy, copy_dimension, dimensions) = a_roof_on_a_measured_base(&mut s);
+    run(&mut s, "sketch.finish", json!({}));
+    widen_block(&mut s, block, 32.0);
+    run(&mut s, "sketch.edit", json!({"sketch": roof}));
+    let before = sketch(&s);
+    for (id, params, why) in [
+        ("sketch.offset", json!({"curves": ["f1"], "distance": 2}), "solve the existing sketch constraints before offsetting"),
+        ("sketch.extend", json!({"curve": "f1", "at": [90, 0]}), "solve the existing sketch constraints before extending"),
+        ("sketch.offset.break", json!({"curve": copy}), "cannot break an offset with conflicting dimensions"),
+        ("sketch.trim", json!({"curve": "f1", "at": [85, 0]}), "cannot release an offset with conflicting dimensions"),
+        ("sketch.delete", json!({"entities": [copy_dimension]}), "cannot remove an offset dimension from a conflicting sketch"),
+    ] {
+        let error = s.execute(id, &params).unwrap_err().to_string();
+        let (_, named) = error.split_once(&format!("{why} (conflicting: ")).unwrap_or_else(|| panic!("{id}: {error}"));
+        let named: Vec<&str> = named.trim_end_matches(')').split(", ").collect();
+        assert!(dimensions.iter().all(|d| named.contains(&d.as_str())), "{id}: {error}, not all of {dimensions:?}");
+        assert!(!named.contains(&copy_dimension.as_str()), "{id}: {error}");
+        assert_eq!(sketch(&s), before, "{id}");
+    }
+}
+
 /// #35963: the end of the floor's offset, 3 below it, is held on the wall's line. The fillet cuts
 /// the floor back to x = 25 and the offset with it, so holding that end at the wall would tilt the
 /// wall, or conflict where the wall is fixed upright. It is let go and named, the offset ends at
