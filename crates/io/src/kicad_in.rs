@@ -1644,7 +1644,7 @@ fn parse_graphic(kind: &str, expr: &Expr<'_>, warnings: &mut Vec<String>, arc_bu
             (Some(a), Some(b)) => {
                 outline = scalar(expr, "radius").and_then(|radius| rounded_rect_outline(a, b, radius));
                 match &outline {
-                    Some(rounded) => rounded_rect_points(rounded, arc_budget)?,
+                    Some(rounded) => drawn_rect_points(rounded, arc_budget)?,
                     None => vec![a, [b[0], a[1]], b, [a[0], b[1]]],
                 }
             }
@@ -1739,7 +1739,7 @@ fn rounded_rect_outline(a: [f64; 2], b: [f64; 2], radius: f64) -> Option<Loop2> 
 
 /// The points a rectangle with round corners is drawn with. `arc_budget` is how many points the
 /// board's arcs may still be drawn with ([`MAX_OUTLINE_ARC_POINTS`]).
-fn rounded_rect_points(outline: &Loop2, arc_budget: &mut usize) -> Option<Vec<[f64; 2]>> {
+fn drawn_rect_points(outline: &Loop2, arc_budget: &mut usize) -> Option<Vec<[f64; 2]>> {
     if *arc_budget == 0 {
         // Eight chords to the full turn: a quarter turn's two ends and its middle.
         let coarse = cad_geom::buffer::faceted_loop(outline, 8).ok()?;
