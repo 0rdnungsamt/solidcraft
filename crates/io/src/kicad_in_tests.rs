@@ -475,6 +475,31 @@ fn polygon_arcs_past_the_boards_limit_are_drawn_through_three_points() {
     assert!(outline.unwrap().segs.iter().any(|s| matches!(s, Seg2::Arc { .. })));
 }
 
+/// Rectangles with round corners draw on the same limit as the polygons. Past it a corner is drawn
+/// through its two ends and its middle, a full circle with eight points, and the exact outline stays whole.
+#[test]
+fn round_corners_past_the_boards_limit_are_drawn_through_three_points() {
+    let drawn = |source: &str, left: &mut usize| {
+        let expr = Parser { tokens: tokenize(source).unwrap(), next: 0, nodes: 0 }.expression(0).unwrap();
+        parse_graphic("gr_rect", &expr, &mut Vec::new(), left).unwrap()
+    };
+    let arcs = |stroke: &KicadStroke| stroke.outline.as_ref().unwrap().segs.iter().filter(|s| matches!(s, Seg2::Arc { .. })).count();
+    let rectangle = r#"(gr_rect (start 0 0) (end 50 30) (radius 5) (layer "F.SilkS"))"#;
+    let mut left = 1_000;
+    let fine = drawn(rectangle, &mut left);
+    assert!(fine.points.len() > 100, "{}", fine.points.len());
+    assert_eq!(left, 1_000 - fine.points.len());
+    left = 0;
+    let coarse = drawn(rectangle, &mut left);
+    assert_eq!((coarse.points.len(), arcs(&coarse)), (12, 4), "{:?}", coarse.points);
+    // A corner fills two triangles of its 5 x 5 square, each with two sides of 5 at 45 degrees.
+    let twice_area: f64 = coarse.points.iter().zip(coarse.points.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum();
+    let expected = 1500.0 - 4.0 * 25.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    assert!((twice_area.abs() / 2.0 - expected).abs() < 1e-9, "{} not {expected}", twice_area.abs() / 2.0);
+    let circle = drawn(r#"(gr_rect (start 0 0) (end 30 30) (radius 15) (layer "F.SilkS"))"#, &mut left);
+    assert_eq!((circle.points.len(), arcs(&circle)), (8, 1), "{:?}", circle.points);
+}
+
 /// A 50 x 30 board with round corners of 5 and a 10 x 10 cut-out with round corners of 2 is one
 /// exact solid: 1500 - 100 mm2 less the corners of the first and with those of the second.
 #[test]

@@ -70,9 +70,9 @@ const MAX_SILK_ITEMS: usize = 50_000;
 /// How finely arcs and circles are drawn (mm).
 const CURVE_TOLERANCE: f64 = 0.02;
 const MAX_CURVE_SEGMENTS: usize = 4_096;
-/// The most points the arcs of a board's polygons are drawn with, all together. Past it an arc is
-/// drawn through its three points only.
-const MAX_POLYGON_ARC_POINTS: usize = 5_000_000;
+/// The most points the arcs of a board's polygons and the round corners of its rectangles are drawn
+/// with, all together. Past it an arc is drawn through its two ends and its middle only.
+const MAX_OUTLINE_ARC_POINTS: usize = 5_000_000;
 /// Copper foil thickness (1 oz) in millimetres.
 const COPPER_THICKNESS: f64 = 0.035;
 /// The copper plated on the wall of a via's or a pad's hole (mm), for its barrel. KiCad's board file states
@@ -695,7 +695,7 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
         warnings: Vec::new(),
     };
     let mut segments = Vec::new();
-    let mut arc_budget = MAX_POLYGON_ARC_POINTS;
+    let mut arc_budget = MAX_OUTLINE_ARC_POINTS;
     let mut model_count = 0usize;
     let mut pad_count = 0usize;
     let mut text_count = 0usize;
@@ -1644,7 +1644,7 @@ fn parse_graphic(kind: &str, expr: &Expr<'_>, warnings: &mut Vec<String>, arc_bu
             (Some(a), Some(b)) => {
                 outline = scalar(expr, "radius").and_then(|radius| rounded_rect_outline(a, b, radius));
                 match &outline {
-                    Some(rounded) => rounded.polyline(PLATE_CHORD).iter().map(|p| [p.x, p.y]).collect(),
+                    Some(rounded) => rounded_rect_points(rounded, arc_budget)?,
                     None => vec![a, [b[0], a[1]], b, [a[0], b[1]]],
                 }
             }
@@ -1737,10 +1737,23 @@ fn rounded_rect_outline(a: [f64; 2], b: [f64; 2], radius: f64) -> Option<Loop2> 
     Some(Rigid2::shifted(frame.center()).loop2(&centred))
 }
 
+/// The points a rectangle with round corners is drawn with. `arc_budget` is how many points the
+/// board's arcs may still be drawn with ([`MAX_OUTLINE_ARC_POINTS`]).
+fn rounded_rect_points(outline: &Loop2, arc_budget: &mut usize) -> Option<Vec<[f64; 2]>> {
+    if *arc_budget == 0 {
+        // Eight chords to the full turn: a quarter turn's two ends and its middle.
+        let coarse = cad_geom::buffer::faceted_loop(outline, 8).ok()?;
+        return Some(coarse.segs.iter().map(|s| s.start()).map(|p| [p.x, p.y]).collect());
+    }
+    let drawn = outline.polyline(PLATE_CHORD);
+    *arc_budget = arc_budget.saturating_sub(drawn.len());
+    Some(drawn.iter().map(|p| [p.x, p.y]).collect())
+}
+
 /// A polygon's points as it is drawn and, when it has arcs, its exact closed outline. KiCad writes
 /// an arc among the points, `(pts (xy 0 0) (arc (start ...) (mid ...) (end ...)) (xy 9 9))`, and
 /// leaves its two ends out of the points beside it. `arc_budget` is how many points the board's
-/// arcs may still be drawn with ([`MAX_POLYGON_ARC_POINTS`]).
+/// arcs may still be drawn with ([`MAX_OUTLINE_ARC_POINTS`]).
 fn poly_outline(expr: &Expr<'_>, arc_budget: &mut usize) -> Option<(Vec<[f64; 2]>, Option<Loop2>)> {
     let items = children(field(expr, "pts")?);
     if !items.iter().any(|e| head(e) == Some("arc")) {
