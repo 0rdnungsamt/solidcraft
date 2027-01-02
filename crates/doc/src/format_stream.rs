@@ -4399,6 +4399,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 pattern_names_in_order: w.pattern_names_in_order,
                 pattern_names_by_place: false,
                 names_by_pick: false,
+                pieces_by_face: Vec::new(),
                 copy_places: Vec::new(),
                 inactive_pattern_pieces: None,
                 made_component: w.made_component,
@@ -4412,6 +4413,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 added_by_open: None,
+                material: None,
                 scan_mesh_source: None,
                 kind: crate::FeatureKind::Sketch { plane: w.plane, sketch: w.sketch },
             }
@@ -4544,6 +4546,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 pattern_names_in_order: w.pattern_names_in_order,
                 pattern_names_by_place: false,
                 names_by_pick: false,
+                pieces_by_face: Vec::new(),
                 copy_places: Vec::new(),
                 inactive_pattern_pieces: None,
                 made_component: w.made_component,
@@ -4557,6 +4560,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 added_by_open: None,
+                material: None,
                 scan_mesh_source: None,
                 kind: crate::FeatureKind::Import {
                     file: w.file,
@@ -4684,6 +4688,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 pattern_names_in_order: w.pattern_names_in_order,
                 pattern_names_by_place: false,
                 names_by_pick: false,
+                pieces_by_face: Vec::new(),
                 copy_places: Vec::new(),
                 inactive_pattern_pieces: None,
                 made_component: w.made_component,
@@ -4697,6 +4702,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 added_by_open: None,
+                material: None,
                 scan_mesh_source: w.scan_mesh_source,
                 kind: crate::FeatureKind::MeshImport { file: w.file, meshes: w.meshes },
             }
