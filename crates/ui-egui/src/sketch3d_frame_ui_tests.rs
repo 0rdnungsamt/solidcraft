@@ -1820,6 +1820,90 @@ fn a_3d_line_and_an_axis_selected_for_tangent_start_the_tool() {
     assert!(state.sketch(sketch).unwrap().sketch.wire_constraints.is_empty());
 }
 
+/// #46503: the dimensions of 3D lines are drawn with their value, beside what they measure, and a
+/// double-click on one edits it in place. Delete removes the one clicked.
+#[test]
+fn a_3d_dimension_is_drawn_and_edited_in_place() {
+    let (mut h, sketch) = box_and_3d_sketch("Dimensions3d");
+    let lines = h.app.run("sketch.line3d", json!({"points":[[6, 9, 14], [37, 9, 14], [37, 28, 33]]})).unwrap()["curves"].clone();
+    let (a, b) = (lines[0].as_str().unwrap().to_string(), lines[1].as_str().unwrap().to_string());
+    let length = h.app.run("sketch.dimension", json!({"entities": [a]})).unwrap();
+    let rise = h.app.run("sketch.dimension", json!({"entities": [b], "type": "distance_z"})).unwrap();
+    let angle = h.app.run("sketch.dimension", json!({"entities": [a, b]})).unwrap();
+    h.app.session.selection.clear();
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+    let param = |d: &serde_json::Value| d["param"].as_str().unwrap().to_string();
+    let [length, rise, angle] = [&length, &rise, &angle].map(param);
+    let spots = [&length, &rise, &angle].map(|p| crate::dim_view::text_at(p).unwrap_or_else(|| panic!("{p} is drawn")));
+    let view = h.app.viewport.rect.unwrap();
+    for (i, spot) in spots.iter().enumerate() {
+        assert!(view.contains(*spot), "{spots:?}");
+        assert!(spots.iter().skip(i + 1).all(|q| q.distance(*spot) > 10.0), "{spots:?}");
+    }
+    // The length's value sits beside the middle of its line.
+    let [x, y] = h.at(&json!({"world":[21.5, 9, 14]})).unwrap();
+    let off = spots[0].distance(egui::pos2(x as f32, y as f32));
+    assert!((8.0..90.0).contains(&off), "{off} px from the line");
+
+    // A press on a value does not drag it: it has no place of its own.
+    let before = h.app.session.doc.clone();
+    h.step(&json!({"drag":[[spots[0].x, spots[0].y], [spots[0].x + 40.0, spots[0].y + 30.0]]})).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.doc));
+    h.app.session.selection.clear();
+    h.frames(3);
+
+    let at = crate::dim_view::text_at(&length).unwrap();
+    h.step(&json!({"click":[at.x, at.y], "double":true})).unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::editing());
+    h.step(&json!({"text":"43"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert!(!crate::dim_view::editing());
+    let reach = |h: &crate::scenario::Harness| {
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let w = state.sketch(sketch).unwrap().sketch.wires.iter().find(|w| w.id == a).unwrap().clone();
+        w.fit[0].dist(w.fit[1])
+    };
+    assert!((reach(&h) - 43.0).abs() < 1e-6, "{}", reach(&h));
+
+    let at = crate::dim_view::text_at(&angle).unwrap();
+    h.step(&json!({"click":[at.x, at.y]})).unwrap();
+    h.step(&json!({"key":"Delete"})).unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::text_at(&angle).is_none());
+    assert!(crate::dim_view::text_at(&rise).is_some());
+}
+
+/// In a component that is turned and moved, a 3D dimension along an axis measures along the component's
+/// axis, from the line's ends where they are in the world.
+#[test]
+fn a_3d_dimension_follows_its_turned_component() {
+    use solidcraft_engine::sketch::DimFrame;
+    let mut h = crate::scenario::Harness::new();
+    let made = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+    let (component, occurrence) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[20,30,40],"axis":[1,0,0],"angle":"90 deg","capture":true})).unwrap();
+    h.app.run("component.activate", json!({"component":component,"occurrence":occurrence})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"Turned"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    let line = h.app.run("sketch.line3d", json!({"points":[[17, 32, 45], [24, 43, 62]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.dimension", json!({"entities":[line], "type":"distance_z"})).unwrap();
+    h.frames(3);
+    let solved = h.app.session.model.state().sketch(sketch).unwrap().sketch.clone();
+    let along = solved.wires[0].fit[1].z - solved.wires[0].fit[0].z;
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let ends = state.sketch(sketch).unwrap().sketch.wires[0].fit.clone();
+    let seen = crate::dim_view::spatial_dimensions(&h.app, h.app.cam.back());
+    let [s] = &seen[..] else { panic!("one dimension: {seen:?}") };
+    let DimFrame::Linear { p0, p1, dir } = s.frame else { panic!("{:?}", s.frame) };
+    assert!(s.plane.to_world(p0).dist(ends[0]) < 1e-9 && s.plane.to_world(p1).dist(ends[1]) < 1e-9, "{s:?} at {ends:?}");
+    assert!(((p1 - p0).dot(dir).abs() - along.abs()).abs() < 1e-9 && along.abs() > 5.0, "{s:?}, {along} along Z");
+    assert!(s.plane.normal().dot(h.app.cam.back()) > 0.0, "it faces the eye");
+}
+
 #[test]
 fn mixed_3d_constraint_glyph_is_pickable_and_deletable() {
     let (mut h, sketch, _, _) = preselected_one_then_click("Glyph3d", "sketch.constraint.perpendicular", true);

@@ -411,6 +411,7 @@ pub use wire_solve::ModelPlane;
 pub use wire_solve::OriginPlane;
 pub use wire_solve::PlaneOf;
 pub use wire_solve::PointExprs3;
+pub use wire_solve::SeenWireDimension;
 pub use wire_solve::WireConstraint;
 pub use wire_solve::WireConstraintKind;
 pub use wire_solve::WirePoint;

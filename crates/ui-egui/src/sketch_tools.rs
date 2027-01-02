@@ -4126,7 +4126,7 @@ fn wire_glyph_kind(k: &solidcraft_engine::sketch::WireConstraintKind) -> Option<
 }
 
 /// Both solvers retain failing constraints in their own reports.
-fn constraint_is_failing(report: &solidcraft_engine::sketch::SolveReport, id: &str) -> bool {
+pub(crate) fn constraint_is_failing(report: &solidcraft_engine::sketch::SolveReport, id: &str) -> bool {
     report.failing.iter().any(|g| g == id) || report.wires.as_ref().is_some_and(|r| r.failing.iter().any(|g| g == id))
 }
 

@@ -2305,3 +2305,46 @@ fn a_distance_near_its_shortest_solves_from_both_sides() {
         assert_eq!(sk.wire_point_at(&b).unwrap(), v(12.0, 16.0, z), "a refused distance moves nothing");
     }
 }
+
+/// Every kind of 3D dimension is laid out at the size it measures (#46503).
+#[test]
+fn a_3d_dimension_is_laid_out_at_its_size() {
+    use crate::DimFrame;
+    let mut sk = Sketch::new();
+    let a = line(&mut sk, v(6.0, 9.0, 14.0), v(37.0, 9.0, 14.0));
+    let b = line(&mut sk, v(37.0, 9.0, 14.0), v(41.0, 28.0, 33.0));
+    let arc = sk.add_drawn_arc_in(&[v(0.0, 0.0, 50.0), v(3.0, 9.0, 52.0), v(12.0, 1.0, 61.0)], WireSpace::Component).unwrap();
+    let p = |r: String| sk.wire_point(&r).unwrap();
+    let (start, end) = (p(format!("{b}.start")), p(format!("{b}.end")));
+    use WireConstraintKind as W;
+    let kinds = [
+        W::Distance { a: start.clone(), b: end.clone(), value: 0.0 },
+        W::AxisDistance { a: start, b: end.clone(), axis: Axis::Y, reversed: false, value: 0.0 },
+        W::LineDistance { p: end.clone(), line: a.clone(), value: 0.0 },
+        W::PlaneDistance { p: end, plane: OriginPlane::Xy.into(), reversed: false, value: 0.0 },
+        W::Angle { a: a.clone(), b: b.clone(), a_reversed: true, b_reversed: false, value: 0.0 },
+        W::PlaneAngle { line: b, plane: OriginPlane::Xy.into(), reversed: false, value: 0.0 },
+        W::Radius { arc: arc.clone(), value: 0.0 },
+        W::Diameter { arc: arc.clone(), value: 0.0 },
+        W::ArcLength { arc, value: 0.0 },
+    ];
+    for mut kind in kinds {
+        let size = sk.measure_wire_dimension(&kind).unwrap();
+        kind.set_value(size);
+        let mut one = sk.clone();
+        one.add_wire_dimension(kind.clone(), None, true).unwrap();
+        for towards in [v(0.3, -0.8, 0.5), v(-1.0, 0.0, 0.0), v(0.0, 0.0, 1.0)] {
+            let seen = one.seen_wire_dimensions(towards);
+            let [s] = &seen[..] else { panic!("{kind:?}: {seen:?}") };
+            let drawn = match s.frame {
+                DimFrame::Linear { p0, p1, dir } => (p1 - p0).dot(dir).abs(),
+                DimFrame::Radial { radius, diameter, .. } => radius * if diameter { 2.0 } else { 1.0 },
+                DimFrame::Angular { sweep, .. } => sweep,
+                DimFrame::ArcLength { radius, sweep, .. } => radius * sweep,
+                DimFrame::HalfAxis { .. } => panic!("{kind:?}"),
+            };
+            assert!((drawn - size).abs() < 1e-9, "{kind:?}: {drawn} for {size}");
+            assert_eq!((s.shown.kind.value(), s.shown.driven), (Some(size), true), "{kind:?}");
+        }
+    }
+}

@@ -147,6 +147,9 @@ struct Drawn {
     extension_segs: usize,
     /// Text centre in sketch coordinates.
     at: Vec2,
+    /// A dimension of 3D curves, laid out on a plane of its own: its value has no place of its own
+    /// to be dragged to.
+    spatial: bool,
 }
 
 /// The inline value editor: parameter, expression, where it sits, first frame.
@@ -1918,7 +1921,7 @@ fn freed(app: &SolveApp, constraint: &str) -> Option<(String, String)> {
     let sketch = app.session.active_sketch?;
     let mut scratch = app.session.scratch();
     scratch.execute("sketch.toggle_driven", &json!({"constraint": constraint, "driven": false})).ok()?;
-    let param = scratch.doc.sketch(sketch).ok()?.constraints.iter().find(|c| c.id == constraint)?.param.clone()?;
+    let param = scratch.doc.sketch(sketch).ok()?.dimension_param_ids().into_iter().find(|(id, _)| *id == constraint)?.1.to_string();
     let expr = scratch.doc.param(&param)?.expr.clone();
     Some((param, expr))
 }
@@ -2463,9 +2466,9 @@ pub fn drag_start(app: &SolveApp, view: View, press: Pos2, press_sketch: Vec2, o
     let grabbed = DRAWN_IN.with(|d| {
         let d = d.borrow();
         let (_, _, list) = d.iter().find(|(r, t, _)| r.0 == view.0 && *t == tile)?;
-        let pressed = pick(list).filter(|x| !stays(&x.id))?;
+        let pressed = pick(list).filter(|x| !x.spatial && !stays(&x.id))?;
         let group = selected(&pressed.id);
-        let rest = list.iter().filter(|x| group && x.id != pressed.id && selected(&x.id) && !stays(&x.id));
+        let rest = list.iter().filter(|x| group && x.id != pressed.id && !x.spatial && selected(&x.id) && !stays(&x.id));
         Some(std::iter::once(&pressed).chain(rest).map(|x| (Dragged::Sketch(x.id.clone()), x.at)).collect::<Vec<_>>())
     });
     let Some(items) = grabbed else { return false };
@@ -3114,22 +3117,26 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     };
     // Drawn from the typed value's solve, the sketch already holds the draft: it is told apart
     // by its parameter, as below.
-    let mut constraints = sk.constraints.iter().filter(|c| typed.is_none() || !ours(c)).map(|c| (ss, c, false)).collect::<Vec<_>>();
+    let mut constraints = sk.constraints.iter().filter(|c| typed.is_none() || !ours(c)).map(|c| (ss, c, None, false)).collect::<Vec<_>>();
+    // The dimensions of 3D curves, each on a plane of its own (#46503).
+    let seen = spatial_dimensions(app, proj.cam.back());
+    constraints.extend(seen.iter().map(|s| (ss, &s.shown, Some(s), false)));
     if let Some(source) = draft_sketch {
-        constraints.extend(source.sketch.constraints.iter().filter(|c| ours(c)).map(|c| (source, c, true)));
+        constraints.extend(source.sketch.constraints.iter().filter(|c| ours(c)).map(|c| (source, c, None, true)));
     }
     // Text boxes already drawn this frame, in draw order: a later dimension that would land
     // on one of them steps clear of it (#44).
     let mut placed: Vec<Rect> = Vec::new();
     let held = crate::sketch_group_canvas::held_set(&ss.sketch);
     let hidden = crate::sketch_group_canvas::hidden_set(&ss.sketch);
-    for (source, c, is_draft) in constraints {
+    for (source, c, spatial, is_draft) in constraints {
         if !is_draft && (ss.sketch.view.hide_dimensions || hidden.contains(c.id.as_str())) {
             continue;
         }
         let sk = &source.sketch;
         let centres = if is_draft { draft_centres.as_ref().unwrap_or(&centres) } else { &centres };
-        let to = |p: Vec2| proj.to_screen(source.plane.to_world(p));
+        let plane = spatial.map_or(source.plane, |s| s.plane);
+        let to = |p: Vec2| proj.to_screen(plane.to_world(p));
         // A draft is drawn as it will be added: with the preference it was made with.
         let half_axes =
             if is_draft { draft.as_ref().map_or(app.preferences.ellipse_axes, |(_, d)| d.half_axes) } else { app.preferences.ellipse_axes };
@@ -3140,14 +3147,14 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         let reversed = reversed_taper(&c.kind, ratio.as_deref());
         let expr = ratio.as_deref().or(expr);
         let shown = reversed.as_ref().unwrap_or(&c.kind);
-        let Some(frame) = shown_frame(half_axes, sk, shown, c.text) else { continue };
+        let Some(frame) = spatial.map_or_else(|| shown_frame(half_axes, sk, shown, c.text), |s| Some(s.frame)) else { continue };
         let anchor = match frame {
             DimFrame::Linear { p0, p1, .. } => (p0 + p1) * 0.5,
             DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } | DimFrame::HalfAxis { center, .. } => center,
             DimFrame::Angular { vertex, .. } => vertex,
         };
         let Some(px) = mm_per_pixel(to, anchor) else { continue };
-        let failing = source.report.failing.contains(&c.id);
+        let failing = crate::sketch_tools::constraint_is_failing(&source.report, &c.id);
         let col = if failing {
             crate::viewport::Conflict::glyph_colour(app, &tk)
         } else if is_sel(&c.id) || hover.as_deref() == Some(c.id.as_str()) {
@@ -3170,8 +3177,10 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         let size = galley.size() + vec2(6.0, 2.0);
         let half = Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
         // Unplaced linear dimensions sit outside the shape they measure.
-        let away = first_point(sk, &c.kind).and_then(|p| centres.get(p).copied()).unwrap_or(anchor);
-        let reach = dim_reach(sk, shown);
+        let (away, reach) = match spatial {
+            Some(s) => (s.away, s.reach),
+            None => (first_point(sk, &c.kind).and_then(|p| centres.get(p).copied()).unwrap_or(anchor), dim_reach(sk, shown)),
+        };
         let mut text = c.text.or_else(|| default_text(&frame, away, px, half));
         // Automatic placement (#29994): the dimension being placed takes the most readable spot
         // on the pointer's side, against everything drawn before it (it is drawn last), and
@@ -3325,7 +3334,17 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             });
         } else if !is_draft {
             let driven = c.driven.then(|| c.driven_param.clone()).flatten();
-            drawn.push(Drawn { id: c.id.clone(), param: c.param.clone(), driven, text: r, segs, marks, extension_segs, at: lay.text });
+            drawn.push(Drawn {
+                id: c.id.clone(),
+                param: c.param.clone(),
+                driven,
+                text: r,
+                segs,
+                marks,
+                extension_segs,
+                at: lay.text,
+                spatial: spatial.is_some(),
+            });
         }
     }
     // #25276: the hovered dimension names its parameter and expression, so it can be reused
@@ -3353,6 +3372,27 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     set_drawn_in((ui.ctx().viewport_id(), proj.rect), app.viewport.tile, drawn);
     window::paint(app, painter, proj);
     edit_box(app, ui.ctx());
+}
+
+/// The dimensions of the open sketch's 3D curves as the view draws them, its eye `towards` them. They
+/// are laid out where the sketch is solved, as their axes and planes are its component's, and then
+/// placed as the component is.
+pub(crate) fn spatial_dimensions(app: &SolveApp, towards: cad_values::Vec3) -> Vec<solidcraft_engine::sketch::SeenWireDimension> {
+    use solidcraft_engine::doc::{apply_point, apply_vector, mat_inverse};
+    let state = app.session.model.state();
+    let Some(solved) = app.session.active_sketch.and_then(|id| state.sketch(id)) else { return Vec::new() };
+    if solved.sketch.wire_constraints.is_empty() {
+        return Vec::new();
+    }
+    let frame = app.session.active_component_frame();
+    let Some(back) = mat_inverse(&frame) else { return Vec::new() };
+    let mut seen = solved.sketch.seen_wire_dimensions(apply_vector(&back, towards));
+    for s in &mut seen {
+        s.plane.origin = apply_point(&frame, s.plane.origin);
+        s.plane.x = apply_vector(&frame, s.plane.x);
+        s.plane.y = apply_vector(&frame, s.plane.y);
+    }
+    seen
 }
 
 /// The open sketch's curves on screen, which its dimensions keep clear of, and what they were
@@ -4629,6 +4669,7 @@ mod tests {
             marks: Vec::new(),
             extension_segs: 0,
             at: Vec2::ZERO,
+            spatial: false,
         };
         set_drawn((first, canvas), vec![value("c1")]);
         set_drawn((second, canvas), vec![value("c2")]);
@@ -4688,6 +4729,7 @@ mod tests {
             marks: Vec::new(),
             extension_segs: 0,
             at: Vec2::ZERO,
+            spatial: false,
         };
         set_drawn((first, canvas), vec![value("c1")]);
         set_drawn((second, canvas), vec![value("c2")]);
@@ -4718,6 +4760,7 @@ mod tests {
             marks: Vec::new(),
             extension_segs: 0,
             at: Vec2::ZERO,
+            spatial: false,
         };
         set_drawn_in((window, canvas), Some(7), vec![value("c7")]);
         set_drawn_in((window, canvas), Some(8), vec![value("c8")]);
@@ -4857,6 +4900,7 @@ mod tests {
             marks: Vec::new(),
             extension_segs: 0,
             at: Vec2::ZERO,
+            spatial: false,
         };
         set_drawn(view, vec![drawn]);
         h.app.tool = crate::tools::Tool::for_command("sketch.dimension");

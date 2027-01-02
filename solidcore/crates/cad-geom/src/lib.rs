@@ -217,6 +217,7 @@ pub mod simplify;
 pub mod size_walls;
 pub mod sketch;
 pub mod slant;
+pub mod space_dimension;
 pub mod space_points;
 pub mod space_section;
 #[cfg(test)]

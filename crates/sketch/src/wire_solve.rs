@@ -28,10 +28,13 @@ use crate::wire::{Wire, arc_from_3_points, arc_polyline};
 
 #[path = "wire_dual.rs"]
 mod dual;
+#[path = "wire_seen.rs"]
+mod seen;
 use cad_geom::constraint::values::{arc_circle_points, circle_points, plane_abs_distance, plane_normal, plane_point, point_to_curve_distance_sq};
 use cad_geom::constraint::{self, circumcenter, circumradius, size, unit, weight};
 use cad_geom::isolated;
 use dual::{Dual, Num, V};
+pub use seen::SeenWireDimension;
 
 /// Every residual below this (mm) ends the solve.
 const TOL: f64 = 1e-10;
