@@ -1021,8 +1021,8 @@ struct Scope {
     /// Its features and its subcomponents', and the features outside that built its bodies, with the
     /// sketches drawn on those bodies: they all leave this design.
     inside: BTreeSet<u64>,
-    /// The other sketches outside that any of those features uses, and the Import features of the linked
-    /// parts that go along ([`Scope::along`]): copied to the new design, kept here.
+    /// The other sketches outside that any of those features uses or projects from, and the Import
+    /// features of the linked parts that go along ([`Scope::along`]): copied to the new design, kept here.
     carried: BTreeSet<u64>,
     /// The features outside that built its bodies.
     pulled: BTreeSet<u64>,
@@ -1129,6 +1129,21 @@ fn history_from_outside(
     Ok(pulled)
 }
 
+/// What a sketch still projects from.
+fn projected(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &solidcraft_sketch::LinkSource> {
+    let links = match &f.kind {
+        FeatureKind::Sketch { sketch, .. } => sketch.links.as_slice(),
+        _ => &[],
+    };
+    links.iter().filter(|link| !link.frozen).map(|link| &link.source)
+}
+
+/// The sketches a feature uses, or projects from.
+fn sketches_used(f: &solidcraft_doc::Feature) -> BTreeSet<u64> {
+    let from = projected(f).filter_map(|source| solidcraft_doc::project::source_sketches(source).ok()).flatten();
+    f.kind.input_sketches().into_iter().chain(from).collect()
+}
+
 /// Of `sketches`, the sketches outside that the features `leaving` use, those that read a body they
 /// built: drawn on a face, or projecting from a body that `leaves`, or from another such sketch. One
 /// that a feature staying here uses too, or a picture that is not in `subtree` follows, is not among
@@ -1141,24 +1156,13 @@ fn sketches_on_bodies(
     leaves: &dyn Fn(&str) -> bool,
 ) -> BTreeSet<u64> {
     use solidcraft_sketch::LinkSource;
-    let projected = |f: &solidcraft_doc::Feature| -> Vec<LinkSource> {
-        match &f.kind {
-            FeatureKind::Sketch { sketch, .. } => sketch.links.iter().filter(|link| !link.frozen).map(|link| link.source.clone()).collect(),
-            _ => Vec::new(),
-        }
-    };
-    // The sketches a feature uses, or projects from
-    let used_by = |f: &solidcraft_doc::Feature| -> BTreeSet<u64> {
-        let from = projected(f).iter().filter_map(|source| solidcraft_doc::project::source_sketches(source).ok()).flatten().collect::<Vec<_>>();
-        f.kind.input_sketches().into_iter().chain(from).collect()
-    };
     let reads_body = |source: &LinkSource| {
         source.bodies().into_iter().any(leaves) || matches!(source, LinkSource::FeatureBodies { feature } if leaving.contains(feature))
     };
     let mut found: BTreeSet<u64> = BTreeSet::new();
     // In timeline order, so a sketch comes after the ones it projects from
     for f in doc.features.iter().filter(|f| sketches.contains(&f.id)) {
-        if !face_anchors(f).is_empty() || projected(f).iter().any(reads_body) || !used_by(f).is_disjoint(&found) {
+        if !face_anchors(f).is_empty() || projected(f).any(reads_body) || !sketches_used(f).is_disjoint(&found) {
             found.insert(f.id);
         }
     }
@@ -1167,7 +1171,7 @@ fn sketches_on_bodies(
     found.retain(|id| !followed.contains(id));
     while !found.is_empty() {
         let staying = doc.features.iter().filter(|f| !leaving.contains(&f.id) && !found.contains(&f.id));
-        let used: BTreeSet<u64> = staying.flat_map(used_by).filter(|id| found.contains(id)).collect();
+        let used: BTreeSet<u64> = staying.flat_map(sketches_used).filter(|id| found.contains(id)).collect();
         if used.is_empty() {
             break;
         }
@@ -1352,10 +1356,10 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     inside.extend(pulled.iter().copied());
     let mut carried = BTreeSet::new();
     // Its own features can use a sketch drawn outside too, as one from before the component was made (#46663)
-    let mut todo: Vec<u64> = source.features.iter().filter(|f| inside.contains(&f.id)).flat_map(|f| f.kind.input_sketches()).collect();
+    let mut todo: Vec<u64> = source.features.iter().filter(|f| inside.contains(&f.id)).flat_map(sketches_used).collect();
     while let Some(id) = todo.pop() {
         if !inside.contains(&id) && carried.insert(id) {
-            todo.extend(source.feature(id).map(|f| f.kind.input_sketches()).unwrap_or_default());
+            todo.extend(source.feature(id).map(sketches_used).unwrap_or_default());
         }
     }
     // A sketch drawn on a body that was moved in, or projecting from it, leaves with that body's
@@ -6353,6 +6357,35 @@ mod tests {
             assert_eq!(part.doc.features.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Sketch1", "Extrude1"]);
             assert_eq!(volumes(&part)["Foot"], 37 * 23 * 9 * 1000);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sketch that goes along keeps projecting: the sketch it projects from goes along too.
+    #[test]
+    fn a_sketch_that_goes_along_takes_the_sketch_it_projects_from() {
+        let dir = folder("outside-projection");
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Source"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [37, 23]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Traced"}));
+        let refs: Vec<Value> = ["l1", "l2", "l3", "l4"].iter().map(|curve| json!({"sketch": "Source", "curve": curve})).collect();
+        run(&mut s, "sketch.project", json!({"refs": refs}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "component.create", json!({"name": "Post"}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Traced", "distance": 9, "operation": "new", "body_name": "Foot"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let file = dir.join("post.scprt");
+        run(&mut s, "component.save_part", json!({"component": "Post", "path": file}));
+        assert!(["Source", "Traced"].iter().all(|name| s.doc.features.iter().any(|f| f.name == *name)), "both stay here too");
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file}));
+        assert_eq!(part.doc.features.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Source", "Traced", "Extrude1"]);
+        assert_eq!(volumes(&part)["Foot"], 37 * 23 * 9 * 1000);
+        let state = part.world_state().unwrap();
+        let traced = part.doc.features.iter().find(|f| f.name == "Traced").unwrap().id;
+        let links = &state.sketch(traced).unwrap().sketch.links;
+        assert!(links.len() == 4 && links.iter().all(|l| !l.lost && !l.frozen), "{links:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
