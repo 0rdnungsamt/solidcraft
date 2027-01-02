@@ -6827,6 +6827,7 @@ pub(crate) fn preview_handle_line_at(
     let st = crate::open_meshing::shown_world(app);
     let ss = st.sketch(sid)?;
     let (shown, _) = shown_spline_handles(tool.or(app.tool.as_ref()), &ss.sketch, &app.session.selection);
+    let scale = pick_scale(app);
     let mut best: Option<(f32, String, usize, Vec2, Vec2)> = None;
     for id in shown {
         let Some(curve) = ss.sketch.curve_index(&id) else { continue };
@@ -6837,7 +6838,7 @@ pub(crate) fn preview_handle_line_at(
             let (Some(a), Some(b)) = (proj.to_screen(ss.plane.to_world(guide.mirror)), proj.to_screen(ss.plane.to_world(guide.handle))) else {
                 continue;
             };
-            let dd = seg_dist(at, a, b) - 2.0;
+            let dd = seg_dist(at, a, b) / scale - 2.0;
             if dd < 6.0 && best.as_ref().is_none_or(|b| dd < b.0) {
                 best = Some((dd, id.clone(), k, guide.mirror, guide.handle));
             }
@@ -12353,8 +12354,9 @@ pub(crate) fn hover_drawn(hover: &Option<Hit>) -> String {
 fn hovered_body(app: &SolveApp) -> Option<String> {
     let hit = app.viewport.hover.as_ref()?;
     if app.tool.is_some() || crate::brush_3d::edit_picking(app) {
+        let repairs_body = app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.repair_link") && crate::sketch_tools::repairs_body();
         return match hit {
-            Hit::Face { body, .. } => brush_face_hover(app).then(|| body.clone()),
+            Hit::Face { body, .. } => (repairs_body || brush_face_hover(app)).then(|| body.clone()),
             _ => None,
         };
     }
@@ -13960,7 +13962,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 {
                     let m = drawn(b);
                     edge_normals_of(&m);
-                    let point = if carry(b).is_some() { crate::dialogs_move::shown_point(app, body, *point) } else { *point };
+                    // The point is where the design has the edge (`displayed_selection_in`): the whole
+                    // move carries it, as it carries the mesh.
+                    let point = carry(b).map_or(*point, |c| solidcraft_engine::doc::apply_point(&c, *point));
                     if let Some(e) = if (app.preview.active && !app.preview.rolled_back) && app.preview.interaction.is_some() {
                         m.edges.get(*index)
                     } else {
@@ -14450,13 +14454,17 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 } else {
                     (hover_edge, crate::prefs::hover_edge_width(&app.preferences))
                 };
+                // A pick whose row is under the pointer keeps its point where the current type's move
+                // starts from.
+                let on_row = app.dialog.as_ref().is_some_and(|d| d.list_hover.is_some());
+                let mid = if on_row && carry(b).is_some() { crate::dialogs_move::shown_point(app, body, *mid) } else { *mid };
                 let m = drawn(b);
                 edge_normals_of(&m);
                 // Measure measures the piece picked of an edge a seam splits: light that piece.
                 let pieces = if measuring_mesh_edges(app) { m.circular_rim(*index) } else { edge_pieces(b, &m, *index) };
                 for i in pieces {
                     let selected = sel.iter().any(|x| matches!(x, Sel::Edge { body: b, index: j, .. } if b == body && *j == i));
-                    if let Some(e) = if i == *index && app.preview.interaction.is_none() { edge_of(&m, i, *mid) } else { m.edges.get(i) } {
+                    if let Some(e) = if i == *index && app.preview.interaction.is_none() { edge_of(&m, i, mid) } else { m.edges.get(i) } {
                         // A hovered edge that is picked keeps its selection highlight and only
                         // thickens one step; redrawing it in the hover colour would read as if
                         // the pick had come off.
@@ -14729,6 +14737,9 @@ pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, 
     } else if ss.sketch.view.no_snap {
         // With Snap off (Sketch Palette) the point is where the cursor is.
         (lp, None)
+    } else if let Some(step) = crate::prefs::sketch_snap_step(&app.preferences) {
+        // On the user's own step, the same at every zoom (#2604).
+        (solidcraft_engine::view::sketch_grid_lattice(lp, step), None)
     } else if app.preferences.sketch_snap_to_visible_grid {
         // On the lines the grid draws. The lattice is that same step, so a point between crossings
         // lands on the nearest one (#7114).
@@ -17102,6 +17113,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if resp.drag_stopped() || !primary_down {
         crate::drag_extrude::end(app);
+    }
+    // Escape gives up a plane's handle and a value's arrowhead, which have changed nothing yet.
+    // egui ends a drag on Escape, which the releases below would take for letting go.
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        crate::plane_resize::cancel();
+        if crate::feature_dims::dragging() {
+            crate::feature_dims::cancel();
+        }
     }
     if crate::plane_resize::dragging() && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         // A move and the release in one frame (#8265): the plane goes where the button went up,
@@ -24122,6 +24141,14 @@ mod tests {
         if saved { format!("pictures in {}", dir.display()) } else { format!("the pictures could not be saved in {}", dir.display()) }
     }
 
+    /// Whether two pictures of one size (RGBA) show the same: no channel of a pixel is more than one
+    /// level apart. An integrated Intel GPU draws the very same scene a level apart in a few pixels
+    /// from one time to the next (#25939).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn same_picture(a: &[u8], b: &[u8]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1)
+    }
+
     /// The highlight scene as the viewport hands it over keeps its feedback (a hovered face, a
     /// body copied on the CPU) in a block of its own, kept while the highlight is unchanged. That
     /// block is drawn: the picture is the same as with the feedback merged into the scene's own
@@ -24166,8 +24193,8 @@ mod tests {
             let highlight = build_highlight(&app);
             assert!(highlight.blocks.iter().any(|b| !b.bytes.vertices.is_empty()), "the face's feedback is in the highlight's block");
             let (Some(as_handed), Some(merged)) = (render(highlight.clone()), render(highlight.merged())) else { return };
-            assert!(as_handed == merged, "face {index}: the highlight's block is not drawn as its merged triangles are");
-            lit += usize::from(as_handed != plain);
+            assert!(same_picture(&as_handed, &merged), "face {index}: the highlight's block is not drawn as its merged triangles are");
+            lit += usize::from(!same_picture(&as_handed, &plain));
         }
         assert!(lit >= 3, "{lit} faces light up");
     }
@@ -29477,8 +29504,8 @@ mod tests {
     }
 
     /// A whole faded or see-through body lit from the model's own vertices, recoloured in the
-    /// highlight's palette, looks exactly as the copy of its triangles it replaces did: hovered,
-    /// and selected. Skipped without a GPU adapter.
+    /// highlight's palette, looks as the copy of its triangles it replaces did: hovered, and
+    /// selected. Skipped without a GPU adapter.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn faded_and_see_through_bodies_light_as_their_copies_did() {
@@ -29539,7 +29566,7 @@ mod tests {
                     eprintln!("skipping: no GPU adapter");
                     return;
                 };
-                assert!(lit == copied, "{case}, selected {selected}: the recoloured body does not look as its copy did");
+                assert!(same_picture(&lit, &copied), "{case}, selected {selected}: the recoloured body does not look as its copy did");
             }
             app.session.selection.clear();
         }
@@ -29785,6 +29812,28 @@ mod tests {
         dialog_pick(&mut app, &hit, sel);
         assert!(app.highlighted().contains(&Sel::Body { name: body.name.clone() }));
         assert_eq!(build_highlight(&app).merged().tris.len(), expected, "hover must not duplicate the selected body's faces");
+    }
+
+    /// Repair Link on a projection made from a whole body lights the body a click takes (#46022); on
+    /// one made from a face it keeps lighting the face, edge or vertex there.
+    #[test]
+    fn repair_link_lights_the_whole_body_for_a_projection_made_from_one() {
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+        app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"})).unwrap();
+        let face = Hit::Face { body: "Plate".into(), index: 0, point: Vec3::ZERO };
+        let edge = Hit::Edge { body: "Plate".into(), index: 0, mid: Vec3::ZERO, point: Vec3::ZERO };
+        for (source, whole) in [(json!({"body":"Plate"}), true), (json!({"body":"Plate","face":[20,15,10]}), false)] {
+            app.run("sketch.create", json!({"plane":"XY","offset":20})).unwrap();
+            let made = app.run("sketch.project", json!({ "refs": [source] })).unwrap();
+            crate::sketch_tools::start_repair(&mut app, made["links"][0]["link"].as_str().unwrap());
+            assert_eq!(tool_hover(&app, &[edge.clone(), face.clone()]), Some(if whole { face.clone() } else { edge.clone() }));
+            app.viewport.hover = Some(face.clone());
+            assert_eq!(hovered_body(&app), whole.then(|| "Plate".to_string()));
+            // Another tool started over Repair Link lights no whole body.
+            app.start("sketch.include_3d");
+            assert_eq!(hovered_body(&app), None);
+            app.finish_sketch();
+        }
     }
 
     #[test]
