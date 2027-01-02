@@ -8725,6 +8725,14 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     // New optional inputs need model parameter names, while existing dimensions keep theirs.
     trial.doc_mut().name_feature_inputs(id);
     super::extrude_component::apply(&mut trial, id, &ownership, left_frame, cmd)?;
+    // An edit that changes nothing keeps the feature to the bit: a saved direction can come back
+    // from a form with a zero of the other sign, which is equal but saved and fingerprinted as
+    // another number (#27041).
+    if let Some(slot) = trial.doc_mut().feature_mut(id)
+        && *slot == old
+    {
+        slot.clone_from(&old);
+    }
     // What the blend's own build alone computed, reported with the rest (#5694).
     let mut built_alone = 0;
     let mut blend_warning = None;
