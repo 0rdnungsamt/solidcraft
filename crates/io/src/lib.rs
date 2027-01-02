@@ -52,6 +52,7 @@ pub use design::Signer;
 pub use design::THUMBNAIL_SIZE;
 pub use design::UnreadStale;
 pub use design::design_content_sha256;
+pub use design::design_link_paths_version;
 pub use design::design_stamp_facts;
 pub use design::design_stamp_facts_file;
 pub use design::design_text;
@@ -690,6 +691,13 @@ pub fn names_with_solidworks_features(import: &solidcraft_kernel::StepImport, fl
     Some(if flat { flat_body_names(import, &names) } else { names })
 }
 
+/// [`body_name`] for a FreeCAD file's body, whose name is its object's label: automatic names keep
+/// it even where it is a word they give up on elsewhere, as "Body" and "Body001" are the labels
+/// FreeCAD's tree shows for the parts, and the names a rebuilt history gives them (#16160).
+fn freecad_body_name(b: &solidcraft_kernel::ImportedBody, names: StepNames) -> String {
+    if names == StepNames::Auto && !b.name.trim().is_empty() { b.name.clone() } else { body_name(b, names, false) }
+}
+
 /// The body names `records` produces under `names`, read directly from the stored metadata without
 /// rebuilding any B-rep bodies.
 pub fn records_body_names(records: &solidcraft_kernel::ImportRecords, names: StepNames) -> Vec<String> {
@@ -1008,13 +1016,14 @@ pub(crate) fn restated_import_feature(
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
+    let freecad = is_native_cad_path(file) && detects_freecad(bytes);
     // Automatic names never keep a translator's: with no named product, the file's name.
     let solidworks = written_by_solidworks(&imp);
     let body_names: Vec<String> = imp
         .bodies
         .iter()
         .map(|b| {
-            let n = body_name(b, names, solidworks);
+            let n = if freecad { freecad_body_name(b, names) } else { body_name(b, names, solidworks) };
             if names == StepNames::Auto && translator_name(&n) { stem.clone() } else { n }
         })
         .collect();
@@ -1113,7 +1122,8 @@ pub(crate) fn records_import_feature(read: RecordsRead, file: &str, names: StepN
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
     let solidworks = written_by_solidworks(&imp);
-    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, names, solidworks)).collect();
+    let named = |b| if freecad { freecad_body_name(b, names) } else { body_name(b, names, solidworks) };
+    let body_names: Vec<String> = imp.bodies.iter().map(named).collect();
     let skip: Vec<u64> = if freecad { imp.bodies.iter().zip(0u64..).filter(|(b, _)| b.hidden).map(|(_, i)| i).collect() } else { Vec::new() };
     let skip = if skip.len() == imp.bodies.len() { Vec::new() } else { skip };
     let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
@@ -1577,13 +1587,15 @@ pub(crate) fn display_mesh_at(b: &solidcraft_kernel::Body, quality: MeshQuality)
 /// to the same point are one, as a reader sees them. `None` when every side is used twice.
 #[cfg(test)]
 pub(crate) fn unsealed_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool) -> Option<String> {
-    mesh_topology_note(positions, triangles, as_f32, true)
+    mesh_topology_note(positions, triangles, as_f32, true).0
 }
 
 /// Count edges used once (`once`), edges used more than twice (`over`), edges shared by two
 /// triangles whose boundary runs go the same way (`flipped`), and the lowest invalid edge at file
 /// precision (`as_f32` merges vertices that round to the same `f32` coordinates).
 fn mesh_topology_counts(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool, require_closed: bool) -> (usize, usize, usize, Option<(u32, u32)>) {
+    #[cfg(test)]
+    topology_scope::bump_count_calls();
     use std::collections::HashMap;
     // The vertex each index is in the file: itself, or the first with the same f32 point.
     let canon: Vec<u32> = if as_f32 {
@@ -1618,13 +1630,16 @@ fn mesh_topology_counts(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool
     let (mut over, mut once, mut flipped, mut first) = (0usize, 0usize, 0usize, None::<(u32, u32)>);
     for (&side, &(fwd, bwd)) in &uses {
         let n = fwd + bwd;
-        if (fwd == 1 && bwd == 1) || (n == 1 && !require_closed) {
+        if fwd == 1 && bwd == 1 {
             continue;
         }
         if n > 2 {
             over += 1;
         } else if n == 1 {
             once += 1;
+            if !require_closed {
+                continue;
+            }
         } else {
             flipped += 1;
         }
@@ -1636,15 +1651,20 @@ fn mesh_topology_counts(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool
     (once, over, flipped, first)
 }
 
-/// Check incidence at the file's precision. A sheet can have edges used once along its boundary.
-fn mesh_topology_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool, require_closed: bool) -> Option<String> {
+/// Check incidence at the file's precision, returning both the human-readable defect note (if any)
+/// and the raw edge counts so callers can reuse them without a second triangle pass. A sheet can
+/// have edges used once along its boundary.
+fn mesh_topology_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool, require_closed: bool) -> (Option<String>, MeshTopologyCounts) {
     let (once, over, flipped, first) = mesh_topology_counts(positions, triangles, as_f32, require_closed);
-    let p = positions.get(first?.0 as usize)?;
+    let counts = MeshTopologyCounts { has_tris: true, open_edges: once, non_manifold_edges: over, inverted_edges: flipped };
+    let Some(p) = first.and_then(|f| positions.get(f.0 as usize)) else {
+        return (None, counts);
+    };
     // (to the micrometre, a hair below zero reading 0)
     let um = |v: f64| (v * 1e6).round() / 1e6 + 0.0;
     let sides = |n: usize| if n == 1 { "1 side".to_string() } else { format!("{n} sides") };
     let mut what = Vec::new();
-    if once > 0 {
+    if require_closed && once > 0 {
         what.push(format!("{} used by one triangle only (a hole)", sides(once)));
     }
     if over > 0 {
@@ -1654,13 +1674,234 @@ fn mesh_topology_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool, 
         what.push(format!("{} shared by two triangles facing opposite ways (inverted winding)", sides(flipped)));
     }
     let problem = if require_closed { "is not a clean closed surface" } else { "has non-manifold edges" };
-    Some(format!(
+    let note = Some(format!(
         "the mesh written {problem}: {}; a vertex of the first is at ({}, {}, {}). Slicers will report or repair it",
         what.join("; "),
         um(p.x),
         um(p.y),
         um(p.z)
-    ))
+    ));
+    (note, counts)
+}
+
+/// Per-body mesh closure counts at an export format's coordinate precision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BodyMeshTopology {
+    /// Name of the exported body.
+    pub body: String,
+    /// True when the welded mesh has at least one surviving triangle and zero open, non-manifold,
+    /// or inverted-winding edges.
+    pub watertight: bool,
+    /// Edges used by a single triangle (holes or unsealed sheet boundaries).
+    pub open_edges: usize,
+    /// Edges shared by more than two triangles (non-manifold).
+    pub non_manifold_edges: usize,
+    /// Edges shared by two triangles facing opposite ways (inverted winding).
+    pub inverted_edges: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MeshTopologyCounts {
+    has_tris: bool,
+    open_edges: usize,
+    non_manifold_edges: usize,
+    inverted_edges: usize,
+}
+
+/// Scoped per-body mesh topology collector populated directly by the mesh writers (`STL`, `OBJ`,
+/// `3MF`, grouped exports) so `require_watertight` never tessellates or welds a body twice.
+mod topology_scope {
+    use std::cell::{Cell, RefCell};
+    use std::sync::{Arc, Mutex};
+
+    use super::{BodyMeshTopology, IoError, MeshTopologyCounts, Result, format_non_watertight_error};
+
+    #[derive(Clone)]
+    pub(crate) struct Scope {
+        pub(crate) strict: bool,
+        reports: Arc<Mutex<Vec<BodyMeshTopology>>>,
+        #[cfg(test)]
+        count_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    thread_local! {
+        static CURRENT: RefCell<Option<Scope>> = const { RefCell::new(None) };
+        static LAST_COUNTS: Cell<Option<MeshTopologyCounts>> = const { Cell::new(None) };
+    }
+
+    pub(crate) struct Guard(Option<Scope>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LAST_COUNTS.with(|c| c.set(None));
+            CURRENT.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+
+    pub(crate) fn new(strict: bool) -> Scope {
+        Scope {
+            strict,
+            reports: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(test)]
+            count_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bump_count_calls() {
+        CURRENT.with(|slot| {
+            if let Some(scope) = slot.borrow().as_ref() {
+                scope.count_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_calls() -> usize {
+        CURRENT.with(|slot| slot.borrow().as_ref().map_or(0, |s| s.count_calls.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
+    pub(crate) fn current() -> Option<Scope> {
+        CURRENT.with(|slot| slot.borrow().clone())
+    }
+
+    pub(crate) fn enter(scope: Option<Scope>) -> Guard {
+        LAST_COUNTS.with(|c| c.set(None));
+        Guard(CURRENT.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), scope)))
+    }
+
+    pub(crate) fn active() -> bool {
+        CURRENT.with(|slot| slot.borrow().is_some())
+    }
+
+    pub(crate) fn is_strict() -> bool {
+        CURRENT.with(|slot| slot.borrow().as_ref().is_some_and(|s| s.strict))
+    }
+
+    pub(crate) fn set_last_counts(counts: Option<MeshTopologyCounts>) {
+        LAST_COUNTS.with(|c| c.set(counts));
+    }
+
+    pub(crate) fn take_last_counts() -> Option<MeshTopologyCounts> {
+        LAST_COUNTS.with(|c| c.replace(None))
+    }
+
+    pub(crate) fn push(report: BodyMeshTopology) {
+        CURRENT.with(|slot| {
+            if let Some(scope) = slot.borrow().as_ref()
+                && let Ok(mut guard) = scope.reports.lock()
+            {
+                guard.push(report);
+            }
+        });
+    }
+
+    pub(crate) fn enforce_strict() -> Result<()> {
+        let err = CURRENT.with(|slot| {
+            let borrowed = slot.borrow();
+            let scope = borrowed.as_ref()?;
+            if !scope.strict {
+                return None;
+            }
+            let guard = scope.reports.lock().ok()?;
+            format_non_watertight_error(&guard)
+        });
+        if let Some(msg) = err {
+            return Err(IoError::Invalid(msg));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take(scope: &Scope) -> Vec<BodyMeshTopology> {
+        scope.reports.lock().map(|mut guard| std::mem::take(&mut *guard)).unwrap_or_default()
+    }
+}
+
+/// Run a mesh export closure `f`, collecting per-body [`BodyMeshTopology`] directly from the
+/// writer's welded meshes without re-tessellating or re-welding. When `strict` is `true`, each
+/// writer also refuses non-watertight meshes before returning its encoded bytes.
+pub fn collect_mesh_topology<T, E>(
+    strict: bool,
+    f: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<(T, Vec<BodyMeshTopology>), E> {
+    let scope = topology_scope::new(strict);
+    let _guard = topology_scope::enter(Some(scope.clone()));
+    let value = f()?;
+    Ok((value, topology_scope::take(&scope)))
+}
+
+/// Build a [`BodyMeshTopology`] report for a welded mesh when a [`collect_mesh_topology`] scope is
+/// active. When `reuse_weld_counts` is `true` and the weld pass already ran `mesh_topology_counts`
+/// at the exact written precision, its counts are reused directly without a second triangle pass.
+pub(crate) fn body_topology_report(
+    name: &str,
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    as_f32: bool,
+    reuse_weld_counts: bool,
+) -> Option<BodyMeshTopology> {
+    let cached = topology_scope::take_last_counts();
+    if !topology_scope::active() {
+        return None;
+    }
+    let counts = if reuse_weld_counts && let Some(c) = cached {
+        c
+    } else {
+        let has_tris = has_surviving_facets(positions, triangles, as_f32);
+        let (open_edges, non_manifold_edges, inverted_edges, _) = mesh_topology_counts(positions, triangles, as_f32, true);
+        MeshTopologyCounts { has_tris, open_edges, non_manifold_edges, inverted_edges }
+    };
+    let watertight = counts.has_tris && counts.open_edges == 0 && counts.non_manifold_edges == 0 && counts.inverted_edges == 0;
+    Some(BodyMeshTopology {
+        body: name.to_string(),
+        watertight,
+        open_edges: counts.open_edges,
+        non_manifold_edges: counts.non_manifold_edges,
+        inverted_edges: counts.inverted_edges,
+    })
+}
+
+/// Record a body's [`BodyMeshTopology`] into the active [`collect_mesh_topology`] scope (if any).
+pub(crate) fn record_mesh_topology(report: Option<BodyMeshTopology>) {
+    if let Some(report) = report {
+        topology_scope::push(report);
+    }
+}
+
+/// Enforce the active [`collect_mesh_topology`] scope's `strict` guard before returning encoded
+/// mesh bytes to the caller.
+pub(crate) fn finish_mesh_topology() -> Result<()> {
+    topology_scope::enforce_strict()
+}
+
+/// Format a refusal message when one or more exported bodies in `reports` are not watertight.
+#[must_use]
+pub fn format_non_watertight_error(reports: &[BodyMeshTopology]) -> Option<String> {
+    let mut bad = Vec::new();
+    for r in reports {
+        if r.watertight {
+            continue;
+        }
+        let mut parts = Vec::new();
+        if r.open_edges > 0 {
+            parts.push(if r.open_edges == 1 { "1 open edge".to_string() } else { format!("{} open edges", r.open_edges) });
+        }
+        if r.non_manifold_edges > 0 {
+            parts.push(if r.non_manifold_edges == 1 {
+                "1 non-manifold edge".to_string()
+            } else {
+                format!("{} non-manifold edges", r.non_manifold_edges)
+            });
+        }
+        if r.inverted_edges > 0 {
+            parts.push(if r.inverted_edges == 1 { "1 inverted edge".to_string() } else { format!("{} inverted edges", r.inverted_edges) });
+        }
+        if parts.is_empty() {
+            parts.push("no surviving triangles".to_string());
+        }
+        bad.push(format!("{} ({})", r.body, parts.join(", ")));
+    }
+    if bad.is_empty() { None } else { Some(format!("mesh is not watertight: {}", bad.join("; "))) }
 }
 
 /// Result of [`weld_closed_lines`]: welded vertices, triangles, preserved triangle tags, tracked
@@ -1708,7 +1949,7 @@ pub(crate) fn prepare_metres_stl(b: &solidcraft_kernel::Body, positions: &[Vec3]
     let in_metres: Vec<Vec3> = positions.iter().map(|p| *p * 1e-3).collect();
     let (pos, tris, _, _, _, _) = weld_closed_lines(&in_metres, triangles, &[], &[], 0.0, topology_check(b), true);
     let has_facets = has_surviving_facets(&pos, &tris, true);
-    let closed_in_f32 = has_facets && mesh_topology_note(&pos, &tris, true, true).is_none();
+    let closed_in_f32 = has_facets && mesh_topology_note(&pos, &tris, true, true).0.is_none();
     (Mesh { positions: pos, triangles: tris, ..Mesh::default() }, has_facets, closed_in_f32)
 }
 
@@ -1726,22 +1967,26 @@ fn retry_smaller_welds(
     as_f32: bool,
 ) -> WeldedMesh {
     if triangles.is_empty() {
+        topology_scope::set_last_counts(Some(MeshTopologyCounts { has_tris: false, open_edges: 0, non_manifold_edges: 0, inverted_edges: 0 }));
         return (original.0, original.1, original.2, original.3, eps, None);
     }
-    let defect = |pos: &[Vec3], tris: &[[u32; 3]], f32_prec: bool| -> Option<String> {
+    let defect = |pos: &[Vec3], tris: &[[u32; 3]], f32_prec: bool| -> (Option<String>, MeshTopologyCounts) {
         if !has_surviving_facets(pos, tris, f32_prec) {
-            return Some(if f32_prec {
+            let msg = if f32_prec {
                 "the mesh written lost every triangle at 32-bit float precision".to_string()
             } else {
                 "welding collapsed every triangle".to_string()
-            });
+            };
+            return (Some(msg), MeshTopologyCounts { has_tris: false, open_edges: 0, non_manifold_edges: 0, inverted_edges: 0 });
         }
         mesh_topology_note(pos, tris, f32_prec, require_closed)
     };
-    let Some(note) = defect(&original.0, &original.1, as_f32) else {
+    let (orig_note, orig_counts) = defect(&original.0, &original.1, as_f32);
+    let Some(note) = orig_note else {
+        topology_scope::set_last_counts(Some(orig_counts));
         return (original.0, original.1, original.2, original.3, eps, None);
     };
-    let mut f64_clean = (as_f32 && defect(&original.0, &original.1, false).is_none())
+    let mut f64_clean = (as_f32 && defect(&original.0, &original.1, false).0.is_none())
         .then(|| (original.0.clone(), original.1.clone(), original.2.clone(), original.3.clone(), eps));
     for factor in [0.1, 0.01, 0.001, 0.0001, 1e-6, 0.0] {
         let distance = eps * factor;
@@ -1749,10 +1994,12 @@ fn retry_smaller_welds(
         if candidate.1.is_empty() {
             continue;
         }
-        if defect(&candidate.0, &candidate.1, as_f32).is_none() {
+        let (cand_note, cand_counts) = defect(&candidate.0, &candidate.1, as_f32);
+        if cand_note.is_none() {
+            topology_scope::set_last_counts(Some(cand_counts));
             return (candidate.0, candidate.1, candidate.2, candidate.3, distance, None);
         }
-        if f64_clean.is_none() && as_f32 && defect(&candidate.0, &candidate.1, false).is_none() {
+        if f64_clean.is_none() && as_f32 && defect(&candidate.0, &candidate.1, false).0.is_none() {
             f64_clean = Some((candidate.0, candidate.1, candidate.2, candidate.3, distance));
         }
     }
@@ -1766,10 +2013,13 @@ fn retry_smaller_welds(
         let qpos: Vec<Vec3> = clean_pos.iter().copied().map(snap_f32).collect();
         let qlines: Vec<Vec<Vec3>> = clean_paths.iter().map(|path| path.iter().filter_map(|&v| qpos.get(v as usize).copied()).collect()).collect();
         let snapped = threemf::weld_tagged_lines(&qpos, &clean_tris, &clean_tags, 0.0, &qlines);
-        if defect(&snapped.0, &snapped.1, true).is_none() {
+        let (snap_note, snap_counts) = defect(&snapped.0, &snapped.1, true);
+        if snap_note.is_none() {
+            topology_scope::set_last_counts(Some(snap_counts));
             return (snapped.0, snapped.1, snapped.2, snapped.3, distance, None);
         }
     }
+    topology_scope::set_last_counts(Some(orig_counts));
     (original.0, original.1, original.2, original.3, eps, Some(note))
 }
 
@@ -1784,6 +2034,7 @@ fn weld_closed_lines(
     require_closed: Option<bool>,
     as_f32: bool,
 ) -> WeldedMesh {
+    topology_scope::set_last_counts(None);
     let original = threemf::weld_tagged_lines(positions, triangles, tags, eps, lines);
     match require_closed {
         Some(closed) => retry_smaller_welds(positions, triangles, tags, lines, eps, original, closed, as_f32),
@@ -2032,8 +2283,103 @@ struct PreparedGroup {
 struct PreparedGroupedMesh {
     /// Scaled welded vertex positions per successfully meshed body.
     body_positions: Vec<Vec<Vec3>>,
+    /// Deduplicated 0-based welded vertex pairs `[u, v]` for B-rep / group-boundary feature edges per body.
+    body_feature_edges: Vec<Vec<[u32; 2]>>,
     groups: Vec<PreparedGroup>,
     notes: Vec<String>,
+}
+
+struct BodyEdgeMeta {
+    display_only: bool,
+    seams: Vec<bool>,
+    smooth_edges: Vec<bool>,
+    sharp_edges: Vec<bool>,
+    edge_faces: Vec<Vec<u32>>,
+    paths: Vec<Vec<u32>>,
+}
+
+enum EdgeGroupMap<'a> {
+    WholeBody,
+    PerFace,
+    ByTable(&'a [usize]),
+}
+
+/// Populate B-rep periodic-seam and G1-tangent smooth-edge flags on an export `mesh`.
+/// [`solidcraft_kernel::Body::export_mesh_with`] leaves display edge flags unset; flagging here
+/// only when `feature_edges` is requested keeps default exports untouched while excluding periodic
+/// seams and internal G1 fillet rails from emitted `l` feature edges and preserving measured
+/// sub-0.5° B-rep creases (`mesh.sharp_edges`).
+fn flag_export_feature_edges(body: &solidcraft_kernel::Body, mesh: &mut Mesh) {
+    if mesh.display_only_edges || body.is_mesh() {
+        return;
+    }
+    body.flag_mesh_edges(mesh);
+    let tangent = body.tangent_joins(mesh);
+    let n = mesh.edges.len();
+    let mut smooth_edges = Vec::with_capacity(n);
+    let mut sharp_edges = Vec::with_capacity(n);
+    for e in 0..n {
+        let is_tangent = tangent.get(e).copied().unwrap_or(false);
+        let is_sharp = !is_tangent && mesh.sharp_edges.get(e).copied().unwrap_or(false);
+        let is_smooth = is_tangent || (!is_sharp && mesh.smooth_edges.get(e).copied().unwrap_or(false));
+        smooth_edges.push(is_smooth);
+        sharp_edges.push(is_sharp);
+    }
+    mesh.smooth_edges = smooth_edges;
+    mesh.sharp_edges = sharp_edges;
+}
+
+/// Collect unique undirected 0-based vertex-pair segments `[u, v]` along the selected B-rep edges
+/// of a body (`paths` are [`weld_closed_lines`]'s welded vertex paths for `mesh.edges`).
+///
+/// An edge is retained when it is not a display-only mesh outline and is either:
+/// - a non-seam open sheet boundary (`edge_faces.len() == 1`),
+/// - a boundary between two distinct exported face groups (`groups`), or
+/// - a non-seam B-rep crease (`!seams[e] && (sharp_edges[e] || !smooth_edges[e])`).
+fn collect_feature_edge_segments(
+    display_only: bool,
+    seams: &[bool],
+    smooth_edges: &[bool],
+    sharp_edges: &[bool],
+    edge_faces: &[Vec<u32>],
+    paths: &[Vec<u32>],
+    groups: EdgeGroupMap<'_>,
+) -> Vec<[u32; 2]> {
+    if display_only {
+        return Vec::new();
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut segments = Vec::new();
+    for (e, path) in paths.iter().enumerate() {
+        let is_seam = seams.get(e).copied().unwrap_or(false);
+        let is_smooth = smooth_edges.get(e).copied().unwrap_or(false);
+        let is_sharp = sharp_edges.get(e).copied().unwrap_or(false);
+        let incident = edge_faces.get(e).map(Vec::as_slice).unwrap_or(&[]);
+        let open_boundary = !is_seam && incident.len() == 1;
+        let group_boundary = match groups {
+            EdgeGroupMap::WholeBody => false,
+            EdgeGroupMap::PerFace => !is_seam && incident.len() >= 2 && incident.iter().skip(1).any(|&f| Some(f) != incident.first().copied()),
+            EdgeGroupMap::ByTable(table) => {
+                if incident.len() >= 2 {
+                    let first = incident.first().and_then(|&f| table.get(f as usize)).copied();
+                    incident.iter().skip(1).any(|&f| table.get(f as usize).copied() != first)
+                } else {
+                    false
+                }
+            }
+        };
+        let sharp_brep_edge = !is_seam && (is_sharp || !is_smooth);
+        if !(open_boundary || group_boundary || sharp_brep_edge) {
+            continue;
+        }
+        for pair in path.windows(2) {
+            let (Some(&u), Some(&v)) = (pair.first(), pair.get(1)) else { continue };
+            if u != v && seen.insert((u.min(v), u.max(v))) {
+                segments.push([u, v]);
+            }
+        }
+    }
+    segments
 }
 
 fn validate_mesh_face_names(sel: &[&solidcraft_doc::ModelBody], face_names: &FaceNames) -> Result<()> {
@@ -2065,6 +2411,7 @@ fn prepare_grouped_mesh(
     grouping: &MeshGrouping<'_>,
     quality: MeshOptions,
     mm_per_unit: f64,
+    feature_edges: bool,
 ) -> Result<PreparedGroupedMesh> {
     let sel = selected(state, bodies)?;
     match grouping {
@@ -2152,18 +2499,47 @@ fn prepare_grouped_mesh(
     };
 
     let (items, notes) = per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
-        let (m, mut n) = body_mesh(b, body, quality)?;
+        let (mut m, mut n) = body_mesh(b, body, quality)?;
+        if feature_edges {
+            flag_export_feature_edges(&b.body, &mut m);
+        }
         let raw_tris = cad_geom::export_mesh::mesh_triangles(&m);
-        let raw_tri_faces = cad_geom::export_mesh::mesh_tri_faces(&m);
+        let raw_tri_faces = cad_geom::export_mesh::mesh_tri_faces(&m).to_vec();
         let count = u32::try_from(raw_tris.len()).map_err(|_| IoError::Invalid("mesh too large".into()))?;
         let source: Vec<u32> = (0..count).collect();
-        let (positions, triangles, origin, _, _, note) =
-            weld_closed_lines(&m.positions, raw_tris, &source, &[], weld_eps(&b.body), topology_check(&b.body), false);
+        let tracked_lines: &[Vec<Vec3>] = if feature_edges && !m.display_only_edges { &m.edges } else { &[] };
+        let (positions, triangles, origin, paths, _, note) =
+            weld_closed_lines(&m.positions, raw_tris, &source, tracked_lines, weld_eps(&b.body), topology_check(&b.body), false);
+        let report = body_topology_report(&b.name, &positions, &triangles, false, true);
         n.extend(welded_note(&b.name, note, &positions, &triangles, false));
-        Ok(((positions, triangles, origin, raw_tri_faces.to_vec()), n))
+        let edge_meta = if feature_edges {
+            BodyEdgeMeta {
+                display_only: m.display_only_edges,
+                seams: m.seams,
+                smooth_edges: m.smooth_edges,
+                sharp_edges: m.sharp_edges,
+                edge_faces: m.edge_faces,
+                paths,
+            }
+        } else {
+            BodyEdgeMeta {
+                display_only: true,
+                seams: Vec::new(),
+                smooth_edges: Vec::new(),
+                sharp_edges: Vec::new(),
+                edge_faces: Vec::new(),
+                paths: Vec::new(),
+            }
+        };
+        Ok(((positions, triangles, origin, raw_tri_faces, edge_meta, report), n))
     })?;
+    for (_, (_, _, _, _, _, report)) in &items {
+        record_mesh_topology(report.clone());
+    }
+    finish_mesh_topology()?;
 
     let mut body_positions = Vec::with_capacity(items.len());
+    let mut body_feature_edges = Vec::with_capacity(items.len());
     if let Some((group_tokens, key_to_index, per_body_assignments)) = named_plan {
         let sel_index: std::collections::BTreeMap<&str, usize> = sel.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
         let group_count = group_tokens.len();
@@ -2176,10 +2552,16 @@ fn prepare_grouped_mesh(
             })
             .collect();
 
-        for (out_body_idx, (b, (positions, triangles, origin, raw_tri_faces))) in items.iter().enumerate() {
+        for (out_body_idx, (b, (positions, triangles, origin, raw_tri_faces, edge_meta, _))) in items.iter().enumerate() {
             body_positions.push(cad_geom::export_mesh::scaled_positions(positions, mm_per_unit));
-            let Some(&orig_sel_idx) = sel_index.get(b.name.as_str()) else { continue };
-            let Some(assigns) = per_body_assignments.get(orig_sel_idx) else { continue };
+            let Some(&orig_sel_idx) = sel_index.get(b.name.as_str()) else {
+                body_feature_edges.push(Vec::new());
+                continue;
+            };
+            let Some(assigns) = per_body_assignments.get(orig_sel_idx) else {
+                body_feature_edges.push(Vec::new());
+                continue;
+            };
             let mut face_to_group = Vec::with_capacity(assigns.len());
             for (face_idx, key) in assigns.iter().enumerate() {
                 let g_idx = key_to_index.get(key).copied().unwrap_or(0);
@@ -2189,6 +2571,20 @@ fn prepare_grouped_mesh(
                     g.report.source_faces.push((b.name.clone(), face_idx));
                 }
             }
+            let segments = if feature_edges {
+                collect_feature_edge_segments(
+                    edge_meta.display_only,
+                    &edge_meta.seams,
+                    &edge_meta.smooth_edges,
+                    &edge_meta.sharp_edges,
+                    &edge_meta.edge_faces,
+                    &edge_meta.paths,
+                    EdgeGroupMap::ByTable(&face_to_group),
+                )
+            } else {
+                Vec::new()
+            };
+            body_feature_edges.push(segments);
             let default_group = face_to_group.last().copied().unwrap_or(0);
             let partitioned = cad_geom::export_mesh::partition_welded_facets(
                 positions,
@@ -2219,7 +2615,7 @@ fn prepare_grouped_mesh(
             }
         }
         groups.retain(|g| g.report.triangle_count > 0);
-        return Ok(PreparedGroupedMesh { body_positions, groups, notes });
+        return Ok(PreparedGroupedMesh { body_positions, body_feature_edges, groups, notes });
     }
 
     // `MeshGrouping::Face`: one block per active B-rep face, preserving `export_stl_face_solids` naming.
@@ -2230,8 +2626,22 @@ fn prepare_grouped_mesh(
     let several = items.len() > 1;
     let mut used = std::collections::HashSet::new();
     let mut groups = Vec::new();
-    for (out_body_idx, (b, (positions, triangles, origin, raw_tri_faces))) in items.iter().enumerate() {
+    for (out_body_idx, (b, (positions, triangles, origin, raw_tri_faces, edge_meta, _))) in items.iter().enumerate() {
         body_positions.push(cad_geom::export_mesh::scaled_positions(positions, mm_per_unit));
+        let segments = if feature_edges {
+            collect_feature_edge_segments(
+                edge_meta.display_only,
+                &edge_meta.seams,
+                &edge_meta.smooth_edges,
+                &edge_meta.sharp_edges,
+                &edge_meta.edge_faces,
+                &edge_meta.paths,
+                EdgeGroupMap::PerFace,
+            )
+        } else {
+            Vec::new()
+        };
+        body_feature_edges.push(segments);
         let names = solidcraft_doc::naming::face_names(b);
         let mut active_faces = std::collections::BTreeSet::new();
         for &orig in origin {
@@ -2288,7 +2698,7 @@ fn prepare_grouped_mesh(
             });
         }
     }
-    Ok(PreparedGroupedMesh { body_positions, groups, notes })
+    Ok(PreparedGroupedMesh { body_positions, body_feature_edges, groups, notes })
 }
 
 /// ASCII STL partitioned into `solid <name> ... endsolid <name>` blocks according to `grouping`,
@@ -2300,7 +2710,7 @@ pub fn export_stl_grouped(
     quality: impl Into<MeshOptions>,
     mm_per_unit: f64,
 ) -> Result<(Vec<u8>, Vec<WrittenSolidGroup>, Vec<String>)> {
-    let prepared = prepare_grouped_mesh(state, bodies, grouping, quality.into(), mm_per_unit)?;
+    let prepared = prepare_grouped_mesh(state, bodies, grouping, quality.into(), mm_per_unit, false)?;
     let mut out = String::new();
     let mut reports = Vec::with_capacity(prepared.groups.len());
     for g in prepared.groups {
@@ -2324,8 +2734,23 @@ pub fn export_obj_grouped(
     quality: impl Into<MeshOptions>,
     mm_per_unit: f64,
 ) -> Result<(String, Vec<WrittenSolidGroup>, Vec<String>)> {
+    let (out, reports, _, notes) = export_obj_grouped_with_edges(state, bodies, grouping, quality, mm_per_unit, false)?;
+    Ok((out, reports, notes))
+}
+
+/// [`export_obj_grouped`], optionally appending exact non-seam B-rep and group-boundary feature
+/// edges as Wavefront OBJ `l <v1> <v2>` line records referencing the shared 1-based `v` table.
+/// Returns `(obj_text, solid_groups, feature_edge_count, warnings)`.
+pub fn export_obj_grouped_with_edges(
+    state: &ModelState,
+    bodies: &[String],
+    grouping: &MeshGrouping<'_>,
+    quality: impl Into<MeshOptions>,
+    mm_per_unit: f64,
+    feature_edges: bool,
+) -> Result<(String, Vec<WrittenSolidGroup>, usize, Vec<String>)> {
     use std::fmt::Write as _;
-    let prepared = prepare_grouped_mesh(state, bodies, grouping, quality.into(), mm_per_unit)?;
+    let prepared = prepare_grouped_mesh(state, bodies, grouping, quality.into(), mm_per_unit, feature_edges)?;
     let mut out = format!("# SolidCraft OBJ export ({})\n", unit_label(mm_per_unit));
     let mut bases = Vec::with_capacity(prepared.body_positions.len());
     let mut vbase = 1usize;
@@ -2348,7 +2773,19 @@ pub fn export_obj_grouped(
         }
         reports.push(g.report);
     }
-    Ok((out, reports, prepared.notes))
+    let mut edge_count = 0usize;
+    if feature_edges && prepared.body_feature_edges.iter().any(|s| !s.is_empty()) {
+        let _ = writeln!(out, "# Feature edges");
+        for (body_idx, segments) in prepared.body_feature_edges.iter().enumerate() {
+            let base = bases.get(body_idx).copied().unwrap_or(1);
+            for seg in segments {
+                let (a, b) = (seg[0] as usize + base, seg[1] as usize + base);
+                let _ = writeln!(out, "l {a} {b}");
+                edge_count += 1;
+            }
+        }
+    }
+    Ok((out, reports, edge_count, prepared.notes))
 }
 
 /// ASCII STL with one `solid <name>` ... `endsolid <name>` block per B-rep face of the given
@@ -2425,6 +2862,18 @@ fn obj_files_checked(bodies: &[ObjBody<'_>], checks: &[Option<bool>], mtl_name: 
 
 /// [`obj_files_checked`] scaled into `mm_per_unit` millimetres per output length unit.
 pub(crate) fn obj_files_checked_in(bodies: &[ObjBody<'_>], checks: &[Option<bool>], mtl_name: &str, mm_per_unit: f64) -> ObjFiles {
+    obj_files_checked_in_with_edges(bodies, checks, mtl_name, mm_per_unit, false).0
+}
+
+/// [`obj_files_checked_in`], optionally writing exact non-seam sharp B-rep edges as `l <v1> <v2>`
+/// line records per body and returning `(files, feature_edge_count)`.
+pub(crate) fn obj_files_checked_in_with_edges(
+    bodies: &[ObjBody<'_>],
+    checks: &[Option<bool>],
+    mtl_name: &str,
+    mm_per_unit: f64,
+    feature_edges: bool,
+) -> (ObjFiles, usize) {
     let materials = material_names(bodies);
     let mut obj = format!("# SolidCraft OBJ export ({})\n", unit_label(mm_per_unit));
     let mut mtl = String::new();
@@ -2438,6 +2887,7 @@ pub(crate) fn obj_files_checked_in(bodies: &[ObjBody<'_>], checks: &[Option<bool
     }
     let mut warnings = Vec::new();
     let (mut vbase, mut nbase) = (1usize, 1usize);
+    let mut total_edges = 0usize;
     for (i, b) in bodies.iter().enumerate() {
         let name: String = b.name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
         obj += &format!("o {name}\n");
@@ -2447,45 +2897,52 @@ pub(crate) fn obj_files_checked_in(bodies: &[ObjBody<'_>], checks: &[Option<bool
         } else if colored {
             obj += &format!("usemtl {OBJ_NO_COLOR}\n");
         }
-        let (text, vb, nb, note) = mesh_text(b.mesh, checks.get(i).copied(), vbase, nbase, mm_per_unit);
+        let (text, vb, nb, edge_count, note) = mesh_text(b.name, b.mesh, checks.get(i).copied(), vbase, nbase, mm_per_unit, feature_edges);
         if let Some(note) = note {
             warnings.push(format!("{}: {note}", b.name));
         }
         obj += &text;
         vbase = vb;
         nbase = nb;
+        total_edges += edge_count;
     }
-    ObjFiles { obj, mtl, warnings }
+    (ObjFiles { obj, mtl, warnings }, total_edges)
 }
 
-fn weld_obj_mesh(positions: &[Vec3], triangles: &[[u32; 3]], source: &[u32], eps: f64) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>, f64) {
-    let original = threemf::weld_tagged_lines(positions, triangles, source, eps, &[]);
+fn weld_obj_mesh(
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    source: &[u32],
+    lines: &[Vec<Vec3>],
+    eps: f64,
+) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>, Vec<Vec<u32>>, f64) {
+    let original = threemf::weld_tagged_lines(positions, triangles, source, eps, lines);
     if triangles.is_empty() {
-        return (original.0, original.1, original.2, eps);
+        return (original.0, original.1, original.2, original.3, eps);
     }
     let (once, over, flipped, _) = mesh_topology_counts(&original.0, &original.1, false, true);
     if !original.1.is_empty() && once == 0 && over == 0 && flipped == 0 {
-        return (original.0, original.1, original.2, eps);
+        return (original.0, original.1, original.2, original.3, eps);
     }
     let mut best_manifold = None;
     let mut best_nonempty = None;
     for factor in [0.1, 0.01, 0.001, 0.0001, 1e-6, 0.0] {
         let distance = eps * factor;
-        let candidate = threemf::weld_tagged_lines(positions, triangles, source, distance, &[]);
+        let candidate = threemf::weld_tagged_lines(positions, triangles, source, distance, lines);
         if candidate.1.is_empty() {
             continue;
         }
         let (c_once, c_over, c_flipped, _) = mesh_topology_counts(&candidate.0, &candidate.1, false, true);
         if c_once == 0 && c_over == 0 && c_flipped == 0 {
-            return (candidate.0, candidate.1, candidate.2, distance);
+            return (candidate.0, candidate.1, candidate.2, candidate.3, distance);
         }
         if (original.1.is_empty() || over > 0 || flipped > 0) && best_manifold.is_none() && c_over == 0 && c_flipped == 0 {
-            best_manifold = Some((candidate.0, candidate.1, candidate.2, distance));
+            best_manifold = Some((candidate.0, candidate.1, candidate.2, candidate.3, distance));
         } else if original.1.is_empty() && best_nonempty.is_none() {
-            best_nonempty = Some((candidate.0, candidate.1, candidate.2, distance));
+            best_nonempty = Some((candidate.0, candidate.1, candidate.2, candidate.3, distance));
         }
     }
-    best_manifold.or(best_nonempty).unwrap_or((original.0, original.1, original.2, eps))
+    best_manifold.or(best_nonempty).unwrap_or((original.0, original.1, original.2, original.3, eps))
 }
 
 /// The mesh of a body, welded as STL and 3MF are ([`weld`]: vertices closer than
@@ -2493,8 +2950,17 @@ fn weld_obj_mesh(positions: &[Vec3], triangles: &[[u32; 3]], source: &[u32], eps
 /// neighbouring faces share their edge points and the file opens again as a closed solid
 /// (#9074). Each corner keeps the normal it had ([`corner_normals`]), so edges between faces
 /// stay sharp. Vertices and normals are each written once per distinct value. Returns the text,
-/// the bases the next body carries on from, and any topology defect warning.
-fn mesh_text(mesh: &Mesh, check: Option<Option<bool>>, vbase: usize, nbase: usize, mm_per_unit: f64) -> (String, usize, usize, Option<String>) {
+/// the bases the next body carries on from, the count of feature-edge `l` segments written, and
+/// any topology defect warning.
+fn mesh_text(
+    body_name: &str,
+    mesh: &Mesh,
+    check: Option<Option<bool>>,
+    vbase: usize,
+    nbase: usize,
+    mm_per_unit: f64,
+    feature_edges: bool,
+) -> (String, usize, usize, usize, Option<String>) {
     use std::collections::HashMap;
     use std::fmt::Write as _;
     let mut bounds = solidcraft_geom::Aabb3::EMPTY;
@@ -2505,16 +2971,15 @@ fn mesh_text(mesh: &Mesh, check: Option<Option<bool>>, vbase: usize, nbase: usiz
     // Each welded triangle is tagged with the triangle it came from, for its normals.
     let raw_triangles = &mesh.triangles;
     let source: Vec<u32> = (0..raw_triangles.len()).map(|k| u32::try_from(k).unwrap_or(u32::MAX)).collect();
-    let (positions, triangles, from, used_eps, note) = match check {
-        Some(req) => {
-            let (positions, triangles, from, _, used_eps, note) = weld_closed_lines(&mesh.positions, raw_triangles, &source, &[], eps, req, false);
-            (positions, triangles, from, used_eps, note)
-        }
+    let tracked_lines: &[Vec<Vec3>] = if feature_edges && !mesh.display_only_edges { &mesh.edges } else { &[] };
+    let (positions, triangles, from, paths, used_eps, note) = match check {
+        Some(req) => weld_closed_lines(&mesh.positions, raw_triangles, &source, tracked_lines, eps, req, false),
         None => {
-            let (positions, triangles, from, used_eps) = weld_obj_mesh(&mesh.positions, raw_triangles, &source, eps);
-            (positions, triangles, from, used_eps, None)
+            let (positions, triangles, from, paths, used_eps) = weld_obj_mesh(&mesh.positions, raw_triangles, &source, tracked_lines, eps);
+            (positions, triangles, from, paths, used_eps, None)
         }
     };
+    record_mesh_topology(body_topology_report(body_name, &positions, &triangles, false, check.is_some()));
     let mut s = String::new();
     for p in &positions {
         let sp = cad_geom::export_mesh::scale_point(*p, mm_per_unit);
@@ -2546,7 +3011,24 @@ fn mesh_text(mesh: &Mesh, check: Option<Option<bool>>, vbase: usize, nbase: usiz
         let _ = writeln!(faces, "f {a}//{na} {b}//{nb} {c}//{nc}");
     }
     s += &faces;
-    (s, vbase + positions.len(), nbase + nmap.len(), note)
+    let mut edge_count = 0usize;
+    if feature_edges {
+        let segments = collect_feature_edge_segments(
+            mesh.display_only_edges,
+            &mesh.seams,
+            &mesh.smooth_edges,
+            &mesh.sharp_edges,
+            &mesh.edge_faces,
+            &paths,
+            EdgeGroupMap::WholeBody,
+        );
+        for seg in segments {
+            let (a, b) = (seg[0] as usize + vbase, seg[1] as usize + vbase);
+            let _ = writeln!(s, "l {a} {b}");
+            edge_count += 1;
+        }
+    }
+    (s, vbase + positions.len(), nbase + nmap.len(), edge_count, note)
 }
 
 /// The normals at the corners `at` of a welded piece of triangle `t` of `mesh` (the whole
@@ -2994,18 +3476,71 @@ pub fn export_obj(state: &ModelState, bodies: &[String], mtl_name: &str, quality
 
 /// [`export_obj`] scaled into a target length unit (`mm_per_unit` millimetres per unit).
 pub fn export_obj_in(state: &ModelState, bodies: &[String], mtl_name: &str, quality: impl Into<MeshOptions>, mm_per_unit: f64) -> Result<ObjFiles> {
-    obj_export(&selected(state, bodies)?, mtl_name, quality.into(), mm_per_unit)
+    Ok(export_obj_in_with_edges(state, bodies, mtl_name, quality, mm_per_unit, false)?.0)
+}
+
+/// [`export_obj_in`], optionally writing exact non-seam sharp B-rep edges as `l <v1> <v2>` line
+/// records and returning `(files, feature_edge_count)`.
+pub fn export_obj_in_with_edges(
+    state: &ModelState,
+    bodies: &[String],
+    mtl_name: &str,
+    quality: impl Into<MeshOptions>,
+    mm_per_unit: f64,
+    feature_edges: bool,
+) -> Result<(ObjFiles, usize)> {
+    obj_export(&selected(state, bodies)?, mtl_name, quality.into(), mm_per_unit, feature_edges)
 }
 
 /// The OBJ export of the given bodies: the mesh file and the material library beside it.
-fn obj_export(sel: &[&solidcraft_doc::ModelBody], mtl_name: &str, quality: MeshOptions, mm_per_unit: f64) -> Result<ObjFiles> {
-    let (items, mut warnings) = per_placed_body(sel, MeshFailures::KeepSuccessfulBodies, |b, body| body_mesh(b, body, quality))?;
+fn obj_export(
+    sel: &[&solidcraft_doc::ModelBody],
+    mtl_name: &str,
+    quality: MeshOptions,
+    mm_per_unit: f64,
+    feature_edges: bool,
+) -> Result<(ObjFiles, usize)> {
+    let (items, mut warnings) = per_placed_body(sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
+        let (mut m, notes) = body_mesh(b, body, quality)?;
+        if feature_edges {
+            flag_export_feature_edges(&b.body, &mut m);
+        }
+        Ok((m, notes))
+    })?;
     let bodies: Vec<ObjBody<'_>> = items.iter().map(|(b, mesh)| ObjBody { name: b.name.as_str(), mesh, color: b.body.color() }).collect();
     let checks: Vec<Option<bool>> = items.iter().map(|(b, _)| topology_check(&b.body)).collect();
-    let mut files = obj_files_checked_in(&bodies, &checks, mtl_name, mm_per_unit);
+    let (mut files, edge_count) = obj_files_checked_in_with_edges(&bodies, &checks, mtl_name, mm_per_unit, feature_edges);
+    finish_mesh_topology()?;
     warnings.append(&mut files.warnings);
+    warnings.extend(obj_look_note(items.iter().map(|(b, _)| *b)));
     files.warnings = warnings;
-    Ok(files)
+    Ok((files, edge_count))
+}
+
+/// What an OBJ export says of looks its material library leaves out: it holds one colour for a
+/// body, so a see-through setting and faces of another colour are lost. One note names the first
+/// three bodies.
+fn obj_look_note<'a>(bodies: impl Iterator<Item = &'a solidcraft_doc::ModelBody>) -> Option<String> {
+    let loses = |b: &&solidcraft_doc::ModelBody| {
+        b.body.paint().is_some_and(|p| {
+            // The body's own opacity shows only where a face has no paint of its own. A face may
+            // be named more than once, so each is counted once.
+            let painted: std::collections::HashSet<usize> = p.faces.iter().map(|f| f.face).collect();
+            (p.opacity < 1.0 && painted.len() < b.body.face_count())
+                || p.faces.iter().any(|f| f.opacity < 1.0 || b.body.color().map(kd) != Some(kd(f.color)))
+        })
+    };
+    let names: Vec<String> = bodies.filter(loses).map(|b| format!("`{}`", b.name.replace(": skipped: ", ": skipped:\u{a0}"))).collect();
+    let (first, rest) = names.split_at(names.len().min(3));
+    if first.is_empty() {
+        return None;
+    }
+    let what = if names.len() == 1 { "1 body".to_string() } else { format!("{} bodies", names.len()) };
+    let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
+    Some(format!(
+        "OBJ keeps one colour for each body and no transparency, so see-through settings and face colours are left out for {what}: {}{more}",
+        first.join(", ")
+    ))
 }
 
 /// A body's export mesh as [`shared_placements`] gives it: its part's mesh placed
@@ -3377,15 +3912,18 @@ fn mesh_bodies<R: Send>(
     failures: MeshFailures,
     f: impl Fn(&solidcraft_doc::ModelBody, &Placed) -> Result<(R, Vec<String>)> + Sync,
 ) -> Result<MeshedBodies<R>> {
+    let failures = if topology_scope::is_strict() { MeshFailures::RequireAllSelected } else { failures };
     let watch = solidcraft_kernel::watch::current();
     let cancelled = || watch.as_ref().is_some_and(|watch| watch.cancelled());
     let completed = std::sync::Mutex::new(0);
     if let Some(watch) = &watch {
         watch.progress("mesh_export", 0, pairs.len());
     }
+    let topo_scope = topology_scope::current();
     #[cfg(test)]
     let counter_scope = export_mesh_counter::current();
     let thread_results = solidcraft_kernel::map_on_threads(pairs, EXPORT_THREADS, |(b, body)| {
+        let _topo_guard = topology_scope::enter(topo_scope.clone());
         #[cfg(test)]
         let _counter_guard = export_mesh_counter::enter(counter_scope.clone());
         if cancelled() {
@@ -3507,19 +4045,22 @@ fn threemf_objects(
     use std::collections::{BTreeMap, HashMap};
     let meshed = shared_placements(sel);
     let mut copies = if share { mesh_copies(sel, &meshed) } else { BTreeMap::new() };
-    // The bodies with a mesh of their own: each object with its notes, and whether it is clean.
-    let mesh = |which: &[usize]| -> Result<MeshedBodies<(MeshObject, bool, Vec<String>)>> {
+    // The bodies with a mesh of their own: each object with its notes, topology report, and whether it is clean.
+    let mesh = |which: &[usize]| -> Result<MeshedBodies<(MeshObject, bool, Vec<String>, Option<BodyMeshTopology>)>> {
         let pairs: Vec<_> = which.iter().filter_map(|i| Some((*sel.get(*i)?, meshed.get(*i)?))).collect();
         let (done, notes, err) = mesh_bodies(&pairs, failures, |b, body| {
-            let (object, clean, notes) = mesh_object(b, body, tagged, quality)?;
-            Ok(((object, clean, notes.clone()), notes))
+            let (object, clean, notes, report) = mesh_object(b, body, tagged, quality)?;
+            Ok(((object, clean, notes.clone(), report), notes))
         })?;
         Ok((done.into_iter().filter_map(|(k, r)| Some((*which.get(k)?, r))).collect(), notes, err))
     };
     let own: Vec<usize> = (0..sel.len()).filter(|i| !copies.contains_key(i)).collect();
     let (mut made, mut notes, mut err) = mesh(&own)?;
-    let clean: HashMap<usize, (String, Vec<String>)> =
-        made.iter().filter(|(_, (_, clean, _))| *clean).map(|(i, (o, _, notes))| (*i, (format!("{}: ", o.name), notes.clone()))).collect();
+    let clean: HashMap<usize, (String, Vec<String>, Option<BodyMeshTopology>)> = made
+        .iter()
+        .filter(|(_, (_, clean, _, _))| *clean)
+        .map(|(i, (o, _, notes, report))| (*i, (format!("{}: ", o.name), notes.clone(), report.clone())))
+        .collect();
     let alone: Vec<usize> = copies.iter().filter(|(_, c)| !clean.contains_key(&c.of)).map(|(i, _)| *i).collect();
     if !alone.is_empty() {
         copies.retain(|_, c| clean.contains_key(&c.of));
@@ -3529,20 +4070,25 @@ fn threemf_objects(
         err = err.or(more_err);
     }
     for (i, copy) in &copies {
-        let (Some(b), Some((name, of_notes))) = (sel.get(*i), clean.get(&copy.of)) else { continue };
+        let (Some(b), Some((name, of_notes, of_report))) = (sel.get(*i), clean.get(&copy.of)) else { continue };
         // What meshing the part reported is true of each placement of it.
         notes.extend(of_notes.iter().filter_map(|n| Some(format!("{}: {}", b.name, n.strip_prefix(name.as_str())?))));
-        made.push((*i, (MeshObject { name: b.name.clone(), ..MeshObject::default() }, true, Vec::new())));
+        let copy_report = of_report.as_ref().map(|r| BodyMeshTopology { body: b.name.clone(), ..r.clone() });
+        made.push((*i, (MeshObject { name: b.name.clone(), ..MeshObject::default() }, true, Vec::new(), copy_report)));
     }
     if made.is_empty() {
         return Err(err.unwrap_or(IoError::Empty));
     }
     made.sort_by_key(|(i, _)| *i);
+    for (_, (_, _, _, report)) in &made {
+        record_mesh_topology(report.clone());
+    }
+    finish_mesh_topology()?;
     // A body that failed is left out, so the objects are numbered again.
     let at: HashMap<usize, usize> = made.iter().enumerate().map(|(k, (i, _))| (*i, k)).collect();
     let copies =
         copies.into_iter().filter_map(|(i, c)| Some((*at.get(&i)?, threemf::MeshCopy { of: *at.get(&c.of)?, transform: c.transform }))).collect();
-    Ok((made.into_iter().map(|(_, (object, _, _))| object).collect(), copies, notes))
+    Ok((made.into_iter().map(|(_, (object, _, _, _))| object).collect(), copies, notes))
 }
 
 #[allow(dead_code)]
@@ -3775,8 +4321,13 @@ fn weld_for_3mf(b: &solidcraft_doc::ModelBody, m: &Mesh, tagged: bool, notes: &m
 
 /// A body as a 3MF mesh: welded watertight (T-junctions split), coloured, and with `tagged`
 /// each triangle keeps the B-rep face it came from. Also whether welding left no defect to report,
-/// and the notes.
-fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quality: MeshOptions) -> Result<(MeshObject, bool, Vec<String>)> {
+/// the notes, and the optional topology report.
+fn mesh_object(
+    b: &solidcraft_doc::ModelBody,
+    body: &Placed,
+    tagged: bool,
+    quality: MeshOptions,
+) -> Result<(MeshObject, bool, Vec<String>, Option<BodyMeshTopology>)> {
     let (m, mut notes) = body_mesh(b, body, quality)?;
     // Faces with colours of their own tag their triangles.
     let paint = b.body.paint();
@@ -3789,6 +4340,7 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
     let meshing = notes.len();
     let (positions, triangles, origin) = weld_for_3mf(b, &m, tagged, &mut notes)?;
     let clean = notes.len() == meshing;
+    let report = body_topology_report(&b.name, &positions, &triangles, !tagged, true);
     let face_of = |t: &u32| m.tri_face.get(*t as usize).copied().unwrap_or(0);
     let tri_looks =
         if looks.is_empty() { Vec::new() } else { origin.iter().map(|t| by_face.get(&(face_of(t) as usize)).copied().unwrap_or(0)).collect() };
@@ -3815,7 +4367,7 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
         // Export writes triangles; a fan diagonal is a reader's mark on a polygon's split.
         fan_diagonals: Vec::new(),
     };
-    Ok((object, clean, notes))
+    Ok((object, clean, notes, report))
 }
 
 /// Which product heads the STEP assembly.
@@ -5367,6 +5919,34 @@ mod tests {
         // The export that writes one file names no material library it cannot write.
         let o = String::from_utf8(export(&st, &[], Format::OBJ, "part").unwrap()).unwrap();
         assert!(!o.contains("mtllib"), "{o}");
+    }
+
+    #[test]
+    fn obj_export_names_the_bodies_whose_looks_it_leaves_out() {
+        use solidcraft_kernel::{FacePaint, Paint};
+        let (_, m) = model();
+        let mut st = (*m.state()).clone();
+        let red = [1.0, 0.0, 0.0];
+        let plain = st.bodies[0].body.clone().with_color(Some(red));
+        let warnings = |st: &ModelState| export_obj(st, &[], "part.mtl", MeshQuality::default()).unwrap().warnings;
+        let paint = |opacity, faces: Vec<([f32; 3], f32)>| {
+            let faces = faces.into_iter().enumerate().map(|(face, (color, opacity))| FacePaint { face, color, opacity, name: None }).collect();
+            Some(Paint { opacity, faces, name: None, layer: None })
+        };
+        // Nothing is lost: no paint, an opaque body, and a face painted the colour of its body.
+        for look in [None, paint(1.0, Vec::new()), paint(1.0, vec![(red, 1.0)])] {
+            st.bodies[0].body = plain.clone().with_paint(look);
+            assert_eq!(warnings(&st), Vec::<String>::new());
+        }
+        // Lost: a see-through body, a see-through face, and a face of another colour.
+        let name = &st.bodies[0].name.clone();
+        let note = format!(
+            "OBJ keeps one colour for each body and no transparency, so see-through settings and face colours are left out for 1 body: `{name}`"
+        );
+        for look in [paint(0.5, Vec::new()), paint(1.0, vec![(red, 0.5)]), paint(1.0, vec![([0.0, 0.0, 1.0], 1.0)])] {
+            st.bodies[0].body = plain.clone().with_paint(look.clone());
+            assert_eq!(warnings(&st), std::slice::from_ref(&note), "{look:?}");
+        }
     }
 
     /// The design properties land in each format's own metadata (#1015): STEP and IGES headers,
@@ -8349,6 +8929,68 @@ ENDSEC;END-ISO",
             MeshGrouping::Named { face_names: &collide_names, preferred_order: &[], unnamed_solid: Some("walls"), require_named_faces: false };
         let err = export_obj_grouped(&state, &[], &colliding, opts, 1000.0).unwrap_err().to_string();
         assert!(err.contains("port_1"), "{err}");
+
+        // `feature_edges: true` on the compact box writes all 12 sharp B-rep edges as `l` segments
+        // indexing the shared 8-vertex `v` table, while a standalone cylinder writes its 2 circular
+        // rim loops and excludes its internal periodic cylindrical seam.
+        let (edge_obj, _, box_edges, _) = export_obj_grouped_with_edges(&state, &[], &grouping, opts, 1000.0, true).unwrap();
+        let l_lines: Vec<&str> = edge_obj.lines().filter(|l| l.starts_with("l ")).collect();
+        assert_eq!(box_edges, 12, "compact box has 12 sharp B-rep edge segments: {edge_obj}");
+        assert_eq!(l_lines.len(), 12);
+        for line in &l_lines {
+            let ids: Vec<usize> = line.split_whitespace().skip(1).map(|t| t.parse().unwrap()).collect();
+            assert_eq!(ids.len(), 2);
+            assert!((1..=8).contains(&ids[0]) && (1..=8).contains(&ids[1]) && ids[0] != ids[1]);
+        }
+
+        let mut cyl_doc = Document::new("cyl");
+        cyl_doc
+            .add_feature(
+                FeatureKind::Cylinder {
+                    base: point_expr(Vec3::ZERO),
+                    axis: solidcraft_doc::dir_expr(Vec3::Z),
+                    radius: "25".into(),
+                    height: "100".into(),
+                    operation: Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut cyl_model = Model::new();
+        cyl_model.evaluate(&cyl_doc);
+        let cyl_state = cyl_model.state();
+        let (cyl_files, cyl_edges) = export_obj_in_with_edges(&cyl_state, &[], "", opts, 1000.0, true).unwrap();
+        assert!(cyl_edges > 0);
+        let cyl_verts: Vec<Vec3> = cyl_files
+            .obj
+            .lines()
+            .filter_map(|l| l.strip_prefix("v "))
+            .map(|l| {
+                let c: Vec<f64> = l.split_whitespace().map(|t| t.parse().unwrap()).collect();
+                Vec3::new(c[0], c[1], c[2])
+            })
+            .collect();
+        // Every feature-edge segment on a right cylinder lies entirely on z = 0 or z = 0.1 m;
+        // any periodic axial seam segment would connect z = 0 to z = 0.1 m.
+        for line in cyl_files.obj.lines().filter_map(|l| l.strip_prefix("l ")) {
+            let ids: Vec<usize> = line.split_whitespace().map(|t| t.parse().unwrap()).collect();
+            let (za, zb) = (cyl_verts[ids[0] - 1].z, cyl_verts[ids[1] - 1].z);
+            assert!((za - zb).abs() < 1e-12, "axial periodic seam leaked into feature edges: z=({za}, {zb})");
+        }
+
+        // A measured shallow (< 0.5°) B-rep crease has both `smooth_edges` (display threshold) and
+        // `sharp_edges` set; it must still be emitted, while smooth non-sharp joins and seams stay out.
+        let shallow_segments = collect_feature_edge_segments(
+            false,
+            &[false, false, true],
+            &[true, true, false],
+            &[true, false, true],
+            &[vec![0, 1], vec![0, 1], vec![0]],
+            &[vec![0, 1], vec![1, 2], vec![2, 3]],
+            EdgeGroupMap::WholeBody,
+        );
+        assert_eq!(shallow_segments, vec![[0, 1]]);
     }
 
     #[test]
@@ -8402,6 +9044,89 @@ ENDSEC;END-ISO",
         ];
         assert_eq!(written_normal, [0.0, 0.0, 1.0]);
     }
+
+    #[test]
+    fn collect_mesh_topology_reuses_writer_pass_and_refuses_open_sheet() {
+        let mut doc = Document::new("watertight_check");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "20".into(),
+                width: "20".into(),
+                height: "20".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+
+        // Single-pass check: collecting topology during STL export tessellates the body only once
+        // and reuses the weld pass's topology counts without a second triangle pass.
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _counter = export_mesh_counter::enter(Some(hits.clone()));
+        let ((bytes, count_calls), closed) = collect_mesh_topology(true, || {
+            let bytes = export(&state, &[], Format::STL_BINARY, "box")?;
+            Ok::<_, IoError>((bytes, topology_scope::count_calls()))
+        })
+        .unwrap();
+        assert!(!bytes.is_empty());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1, "must not tessellate a second time");
+        assert_eq!(count_calls, 1, "must not run a second topology-count pass");
+        assert_eq!(closed.len(), 1);
+        assert!(closed[0].watertight);
+        assert_eq!((closed[0].open_edges, closed[0].non_manifold_edges, closed[0].inverted_edges), (0, 0, 0));
+        assert!(format_non_watertight_error(&closed).is_none());
+
+        // Defective solid also reuses the counts computed by `retry_smaller_welds` without recounting.
+        let open_pos = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0)];
+        let open_tris = vec![[0, 1, 2]];
+        let ((), defective_reports) = collect_mesh_topology(false, || -> Result<()> {
+            let (p, t, _, _, _, note) = weld_closed_lines(&open_pos, &open_tris, &[], &[], 1e-4, Some(true), false);
+            assert!(note.is_some());
+            let before = topology_scope::count_calls();
+            let report = body_topology_report("DefectiveSolid", &p, &t, false, true);
+            assert_eq!(topology_scope::count_calls(), before, "body_topology_report must reuse weld counts for defective solids");
+            record_mesh_topology(report);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(defective_reports.len(), 1);
+        assert!(!defective_reports[0].watertight);
+        assert_eq!(defective_reports[0].open_edges, 3);
+
+        // Single open triangle mesh body has 3 open edges: report-only returns counts, strict refuses.
+        let open_mesh = solidcraft_kernel::Body::from_packed_mesh_with_fan_diagonals(
+            &[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]],
+            &[[0, 1, 2]],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let mut open_state = ModelState::default();
+        open_state.bodies.push(solidcraft_doc::ModelBody::new("OpenTri".into(), open_mesh, 1));
+        let (_, open) = collect_mesh_topology(false, || export(&open_state, &[], Format::STL_BINARY, "open")).unwrap();
+        assert_eq!(open.len(), 1);
+        assert!(!open[0].watertight);
+        assert_eq!(open[0].open_edges, 3);
+        let err = collect_mesh_topology(true, || export(&open_state, &[], Format::STL_BINARY, "open")).unwrap_err().to_string();
+        assert!(err.contains("OpenTri") && err.contains("3 open edges"), "{err}");
+
+        // Inverted-winding shared edge and zero-triangle formatting are also reported accurately.
+        let mixed = vec![
+            BodyMeshTopology { body: "Flipped".into(), watertight: false, open_edges: 1, non_manifold_edges: 2, inverted_edges: 1 },
+            BodyMeshTopology { body: "Collapsed".into(), watertight: false, open_edges: 0, non_manifold_edges: 0, inverted_edges: 0 },
+        ];
+        let mixed_err = format_non_watertight_error(&mixed).unwrap();
+        assert_eq!(
+            mixed_err,
+            "mesh is not watertight: Flipped (1 open edge, 2 non-manifold edges, 1 inverted edge); Collapsed (no surviving triangles)"
+        );
+    }
 }
 
 /// Shared compile-time input: `crates/io/src/native_cad/fixtures/bracket.FCStd`.
@@ -8420,23 +9145,30 @@ pub fn bracket_with_drawing_views() -> Vec<u8> {
 #[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::unwrap_used)]
 pub fn with_drawing_views(bytes: &[u8], of: &str) -> Vec<u8> {
-    let views = [("TechDraw::DrawViewPart", "View"), ("TechDraw::DrawProjGroupItem", "Item")];
-    let declared: String = views.iter().zip(9001..).map(|((t, n), id)| format!(r#"<Object type="{t}" name="{n}" id="{id}" />"#)).collect();
-    let data: String = views
+    with_objects(bytes, &[("TechDraw::DrawViewPart", "View"), ("TechDraw::DrawProjGroupItem", "Item")], "Source", of)
+}
+
+/// The FreeCAD file `bytes` with `objects` (type and name) added, each naming its object `of` in a
+/// list of links called `property`.
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used)]
+pub fn with_objects(bytes: &[u8], objects: &[(&str, &str)], property: &str, of: &str) -> Vec<u8> {
+    let declared: String = objects.iter().zip(9001..).map(|((t, n), id)| format!(r#"<Object type="{t}" name="{n}" id="{id}" />"#)).collect();
+    let data: String = objects
         .iter()
         .map(|(_, n)| {
             format!(
-                r#"<Object name="{n}"><Properties Count="1" TransientCount="0"><Property name="Source" type="App::PropertyLinkList"><LinkList count="1"><Link value="{of}"/></LinkList></Property></Properties></Object>"#
+                r#"<Object name="{n}"><Properties Count="1" TransientCount="0"><Property name="{property}" type="App::PropertyLinkList"><LinkList count="1"><Link value="{of}"/></LinkList></Property></Properties></Object>"#
             )
         })
         .collect();
-    let depends: String = views.iter().map(|(_, n)| format!(r#"<ObjectDeps Name="{n}" Count="1"><Dep Name="{of}"/></ObjectDeps>"#)).collect();
+    let depends: String = objects.iter().map(|(_, n)| format!(r#"<ObjectDeps Name="{n}" Count="1"><Dep Name="{of}"/></ObjectDeps>"#)).collect();
     with_document_xml(bytes, |xml| {
         // Each list says how many objects it holds.
         let counted = |xml: String, list: &str| {
             let at = xml.find(list).unwrap() + list.len();
             let end = at + xml[at..].find('"').unwrap();
-            let count = xml[at..end].parse::<usize>().unwrap() + views.len();
+            let count = xml[at..end].parse::<usize>().unwrap() + objects.len();
             format!("{}{count}{}", &xml[..at], &xml[end..])
         };
         counted(counted(xml, r#"<Objects Count=""#), r#"<ObjectData Count=""#)
@@ -8445,6 +9177,46 @@ pub fn with_drawing_views(bytes: &[u8], of: &str) -> Vec<u8> {
             .replace("</Objects>", &format!("{declared}</Objects>"))
             .replace("</ObjectData>", &format!("{data}</ObjectData>"))
     })
+}
+
+/// The FreeCAD file `bytes`, saved without a window, with the `Visibility` of its objects `own` set,
+/// and saved with one, whose views show or hide the objects `views`, unless there are none.
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used)]
+pub fn with_visibility(bytes: &[u8], own: &[(&str, bool)], views: &[(&str, bool)]) -> Vec<u8> {
+    use std::io::Write;
+
+    let bytes = with_document_xml(bytes, |mut xml| {
+        for (name, shown) in own {
+            let mut at = xml.find("<ObjectData").unwrap();
+            for step in [&format!(r#"<Object name="{name}""#), r#"<Property name="Visibility""#, r#"<Bool value=""#] {
+                at += xml[at..].find(step).unwrap() + step.len();
+            }
+            let end = at + xml[at..].find('"').unwrap();
+            xml.replace_range(at..end, &shown.to_string());
+        }
+        xml
+    });
+    if views.is_empty() {
+        return bytes;
+    }
+    let data: String = views
+        .iter()
+        .map(|(name, shown)| {
+            format!(
+                r#"<ViewProvider name="{name}" expanded="0"><Properties Count="1" TransientCount="0"><Property name="Visibility" type="App::PropertyBool"><Bool value="{shown}"/></Property></Properties></ViewProvider>"#
+            )
+        })
+        .collect();
+    let mut out = zip::ZipWriter::new_append(std::io::Cursor::new(bytes)).unwrap();
+    out.start_file("GuiDocument.xml", zip::write::SimpleFileOptions::default()).unwrap();
+    let count = views.len();
+    write!(
+        out,
+        r#"<?xml version="1.0" encoding="utf-8"?><Document SchemaVersion="1"><ViewProviderData Count="{count}">{data}</ViewProviderData></Document>"#
+    )
+    .unwrap();
+    out.finish().unwrap().into_inner()
 }
 
 /// The FreeCAD file `bytes` with its Document.xml changed by `edit`.

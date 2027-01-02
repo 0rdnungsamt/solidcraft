@@ -475,7 +475,7 @@ pub(in crate::cmd) fn body_names_from(s: &Session, at: usize) -> std::collection
 
 /// The names `f` stores for the bodies it makes. A Frame Member keeps the names its lines' bodies
 /// are given with the feature's own settings.
-fn stored_body_names(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &String> {
+pub(in crate::cmd) fn stored_body_names(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &String> {
     let members = match &f.kind {
         FeatureKind::FrameMember { names, .. } => Some(names.values().filter(|n| !n.is_empty())),
         _ => None,
@@ -1131,8 +1131,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.exact_box_pick = false;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;
+            // A copied Fillet keeps or joins split faces as its original does (#37950).
+            nf.keeps_split_lines = f.keeps_split_lines;
             // A copied Boundary Surface through a curve network names its face as its original does.
             nf.network_face_history = f.network_face_history;
+            // A copied Patch names its edges as its original does (#37049).
+            nf.edges_along = f.edges_along;
             // A copied Stitch keeps its original's face naming mode (#44858).
             nf.geometry_face_names = f.geometry_face_names;
             // A copied Import of a linked design names its faces after that design's, as its original
@@ -1181,6 +1185,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.kept_names = kept_names;
             nf.split_names = split.iter().map(|(name, _)| name.clone()).collect();
             nf.touching = f.touching;
+            nf.material.clone_from(&f.material);
             nf.suppressed = f.suppressed;
             for (old, new) in f.param_names.iter().zip(&nf.param_names).filter(|(old, new)| !old.is_empty() && !new.is_empty()) {
                 parameters.insert(old.clone(), new.clone());
@@ -1257,6 +1262,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     for t in &mut turned {
         t.original.clone_expressions(&parameters);
+    }
+    // A material renamed or deleted since the copy comes back with the frame that was copied with it.
+    if let Some(copied) = s.clipboard_doc.clone() {
+        let missing = |f: &solidcraft_doc::Feature| f.material.as_ref().and_then(|m| m.named()).is_some_and(|m| s.doc.material_name(m).is_none());
+        let steps: Vec<u64> = made.iter().map(|m| m.id).filter(|id| s.doc.feature(*id).is_some_and(missing)).collect();
+        super::component_clone::bring_materials(s, &copied, &[], &steps)?;
     }
     s.refresh();
     keep_axes_with_profiles(s, &turned);

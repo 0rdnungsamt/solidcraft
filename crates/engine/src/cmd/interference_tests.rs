@@ -2618,6 +2618,40 @@ fn a_pin_that_fills_its_hole_far_from_the_origin_is_checked_in_little_work() {
     }
 }
 
+/// An exploded view is display only. Two 20 mm cubes in components of their own share 20 x 20 x 5 mm:
+/// the overlap is found also while a view shows the upper one 100 mm higher, and so is the one a
+/// part moved into the lower cube, not captured yet, makes.
+#[test]
+fn an_exploded_view_shown_hides_no_overlap() {
+    let mut s = Session::default();
+    let mut occurrences = Vec::new();
+    for (name, corner) in [("Lower", [0.0, 0.0, 0.0]), ("Upper", [0.0, 0.0, 15.0]), ("Aside", [100.0, 0.0, 0.0])] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        occurrences.push(run(&mut s, "component.create", json!({"name": name}))["occurrence"].clone());
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": corner, "operation": "new", "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": occurrences[1], "translate": [0, 0, 100]}]}));
+    let volumes = |i: &Value| -> Vec<f64> { i["interferences"].as_array().into_iter().flatten().map(|o| f(&o["volume_mm3"])).collect() };
+    let are = |got: &[f64], want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6 * w);
+
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert!(are(&volumes(&i), &[2000.0]), "{i}");
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    assert!(s.shown_apart());
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert!(are(&volumes(&i), &[2000.0]), "the view is shown: {i}");
+    assert!((f(&i["interferences"][0]["center"][2]) - 17.5).abs() < 1e-6, "{i}");
+
+    // Moved to x 10 and z -15, it shares 10 x 20 x 5 mm with the lower cube and stays 10 mm under the upper one.
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrences[2], "translate": [-90, 0, -15], "capture": false}));
+    assert!(s.shown_apart());
+    let i = run(&mut s, "inspect.interference", json!({}));
+    let mut found = volumes(&i);
+    found.sort_by(f64::total_cmp);
+    assert!(are(&found, &[1000.0, 2000.0]), "moved, not captured: {i}");
+}
+
 /// #43183: the exact query tells a pair far apart from a near one and from one body inside
 /// another, whose boxes overlap either way.
 #[cfg(feature = "solidcore")]
@@ -2633,4 +2667,29 @@ fn apart_by_tells_far_bodies_from_near_and_enclosed_ones() {
     assert!(apart("Far"));
     assert!(!apart("Near"));
     assert!(!apart("Inside"));
+}
+
+/// A coil in the groove it was cut with, 0.2 mm clear all along its three turns: the contact
+/// phase finds the two near in a few of the kernel's checks (a count of work, not of time). It
+/// looked for their nearest distance, thousands of checks here and over 25 minutes on a longer
+/// pair, where every place along the turns is about as near as the next. None of that work was
+/// counted either, so a call's time budget could not stop it: a limit of one check does now.
+#[test]
+fn a_coil_along_its_groove_is_found_near_in_little_work() {
+    let mut s = Session::default();
+    let coil = |section: f64| json!({"diameter": 40, "revolutions": 3, "height": 24, "section": "circular", "section_size": section});
+    let with = |mut p: Value, more: Value| {
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        p
+    };
+    run(&mut s, "solid.cylinder", json!({"radius": 30, "height": 60, "base": [0, 0, -15], "operation": "new", "body_name": "Grooved"}));
+    run(&mut s, "solid.coil", with(coil(4.4), json!({"operation": "cut", "targets": ["Grooved"]})));
+    run(&mut s, "solid.coil", with(coil(4.0), json!({"operation": "new", "body_name": "Coil"})));
+    let st = s.model.state();
+    let bodies: Vec<_> = ["Grooved", "Coil"].iter().map(|n| st.bodies.iter().find(|b| b.name == *n).unwrap()).collect();
+    let contact = |polls: u64| solidcraft_kernel::within_polls(polls, || super::NearFaces::new(2).contact(&bodies, 0, 1));
+    let (found, spent) = contact(500);
+    assert!(!spent && matches!(found, super::Contact::Near), "stopped: {spent}");
+    let (found, spent) = contact(1);
+    assert!(spent && matches!(found, super::Contact::Undecided), "stopped: {spent}");
 }

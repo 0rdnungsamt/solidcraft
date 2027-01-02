@@ -5486,9 +5486,56 @@ fn a_locked_bodys_face_has_no_move_copy() {
     s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
     let mut app = SolveApp::new(s, Services::default());
     app.session.selection = vec![solidcraft_engine::Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(3.0, 5.0, 20.0) }];
-    assert!(find(&context_menu::items(&app, &Target::Viewport), "Move/Copy").enabled, "an unlocked body's face");
+    assert!(find(&context_menu::items(&app, &Target::Viewport), "Move/Copy Face").enabled, "an unlocked body's face");
     app.session.visibility.locked_bodies.push("Body1".into());
-    assert!(context_menu::items(&app, &Target::Viewport).iter().all(|i| i.label != "Move/Copy"), "a locked body's face");
+    assert!(context_menu::items(&app, &Target::Viewport).iter().all(|i| i.label != "Move/Copy Face"), "a locked body's face");
+}
+
+/// #45699: a face right-click menu on a placed component offers both `solid.move` (for the face)
+/// and `occurrence.move` (for the occurrence); they must have distinct labels saying what each
+/// moves, and a mixed face+body selection keeps `Move/Copy` because `solid.move` moves the body.
+#[test]
+fn face_menu_distinguishes_move_copy_rows() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    s.execute("component.from_bodies", &json!({"bodies": ["Body1"]})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    let body_name = app.session.world_state().unwrap().bodies[0].name.clone();
+    app.session.selection = vec![solidcraft_engine::Sel::Face { body: body_name.clone(), index: 0, point: Vec3::new(3.0, 5.0, 20.0) }];
+
+    let flat = context_menu::items(&app, &Target::Viewport);
+    assert_eq!(flat.iter().filter(|i| i.id == "solid.move").map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Move/Copy Face"]);
+    assert_eq!(flat.iter().filter(|i| i.id == "occurrence.move").map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Move/Copy Occurrence"]);
+    assert!(flat.iter().all(|i| i.label != "Move/Copy"), "no ambiguous Move/Copy row on a face menu: {flat:?}");
+
+    let shown = context_menu::shown(&app, &Target::Viewport);
+    let top_move = shown.iter().find(|i| i.id == "solid.move").expect("solid.move at top");
+    assert_eq!(top_move.label, "Move/Copy Face");
+    let modify = shown.iter().find(|i| i.id == "ui.menu.modify").expect("Modify submenu");
+    let occ_move = modify.children.iter().find(|i| i.id == "occurrence.move").expect("occurrence.move in Modify");
+    assert_eq!(occ_move.label, "Move/Copy Occurrence");
+
+    // With a body also selected, `solid.move` moves the body rather than the face.
+    app.session.selection.push(solidcraft_engine::Sel::Body { name: body_name.clone() });
+    let mixed = context_menu::items(&app, &Target::Viewport);
+    assert_eq!(mixed.iter().filter(|i| i.id == "solid.move").map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Move/Copy"]);
+
+    // With only the body selected (or in the Browser), `ui.moveBodies` stays `Move/Copy`.
+    app.session.selection = vec![solidcraft_engine::Sel::Body { name: body_name.clone() }];
+    for target in [Target::Viewport, Target::Body { name: body_name.clone() }] {
+        let rows = context_menu::items(&app, &target);
+        assert_eq!(rows.iter().filter(|i| i.id == "ui.moveBodies").map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Move/Copy"]);
+    }
+
+    // With faces from two different bodies selected, `start_on_face` falls back to moving bodies.
+    app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [50, 0, 0]})).unwrap();
+    let other_body = app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).find(|n| n != &body_name).expect("second body");
+    app.session.selection = vec![
+        solidcraft_engine::Sel::Face { body: body_name, index: 0, point: Vec3::new(3.0, 5.0, 20.0) },
+        solidcraft_engine::Sel::Face { body: other_body, index: 0, point: Vec3::new(53.0, 5.0, 20.0) },
+    ];
+    let two_bodies = context_menu::items(&app, &Target::Viewport);
+    assert_eq!(two_bodies.iter().filter(|i| i.id == "solid.move").map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Move/Copy"]);
 }
 
 /// The menu row `label` of a component's Browser menu (in flyout `flyout`, if given): the key it
@@ -5556,4 +5603,173 @@ fn a_rows_key_is_the_one_that_runs_it_where_the_view_is() {
     assert_eq!(command_for(&h.app, "E"), None);
     assert_eq!(display_for(&h.app, "solid.extrude"), None, "a key the preference keeps out of the sketch is not shown");
     assert_eq!(display_for(&h.app, "inspect.measure").as_deref(), Some("I"), "Measure's key works in a sketch too");
+}
+
+/// Show/Hide (V) with a component and a body picked hides both in one undo step.
+#[test]
+fn show_hide_of_a_component_and_a_body_is_one_undo_step() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Loose"})).unwrap();
+    app.run("component.create", json!({"name": "Part"})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let path = app.session.occurrence_children(&[]).unwrap().into_iter().next().expect("the component's placement").path;
+    app.session.selection = vec![solidcraft_engine::Sel::Occurrence { path: path.clone() }, solidcraft_engine::Sel::Body { name: "Loose".into() }];
+    let hidden = |app: &SolveApp| (app.session.occurrence_hidden(&path), app.session.visibility.hidden_bodies.contains(&"Loose".to_string()));
+    let before = app.session.undo.len();
+    context_menu::toggle_visibility(&mut app);
+    assert_eq!(hidden(&app), (true, true), "both are hidden");
+    assert_eq!(app.session.undo.len(), before + 1, "one undo step");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(hidden(&app), (false, false), "one Undo shows both again");
+}
+
+/// Three parts made from bodies of the design, and the first placed once more inside the second.
+fn parts_from_bodies() -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    for (k, name) in ["A", "B", "C"].into_iter().enumerate() {
+        h.app
+            .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20 * k, 0, 0], "operation": "new", "body_name": name}))
+            .unwrap();
+    }
+    h.app.run("component.from_bodies", json!({"bodies": ["A", "B", "C"]})).unwrap();
+    h.frames(3);
+    h
+}
+
+/// An open component menu is built again in every frame. Whether the component can be extracted
+/// is asked once, and starting Move on a placement asks nothing (#46639).
+#[test]
+fn an_open_component_menu_asks_once_whether_it_can_be_extracted() {
+    let asked = || context_menu::EXTRACT_CHECKS.with(|n| n.replace(0));
+    let mut h = parts_from_bodies();
+    let (component, occurrence) = h.app.session.doc.occurrences.iter().find(|o| !o.grounded).map(|o| (o.component, o.id)).unwrap();
+    for target in [Target::Occurrence { path: vec![occurrence] }, Target::Component { id: component }, Target::Component { id: 0 }] {
+        // Changed, so nothing is known.
+        h.app.run("component.rename", json!({"component": component, "name": format!("{target:?}")})).unwrap();
+        h.frames(1);
+        asked();
+        let opened = h.call("ui.menu", json!({"x": 300, "y": 300, "target": target}));
+        assert_eq!(opened["ok"], true, "{opened}");
+        h.frames(8);
+        assert!(h.app.viewport.context_menu.is_some(), "the menu stays open");
+        assert_eq!(asked(), 1, "{target:?}");
+        context_menu::close(&mut h.app);
+        h.frames(1);
+    }
+    h.app.session.selection = vec![solidcraft_engine::Sel::Occurrence { path: vec![occurrence] }];
+    asked();
+    h.app.start("solid.move");
+    assert_eq!(crate::dialogs_move::moving(&h.app), Some(vec![occurrence]));
+    assert_eq!(asked(), 0, "Move needs no answer");
+}
+
+/// The kept answers are those the check gives now, after everything that can change them.
+#[test]
+fn kept_extract_answers_follow_the_design() {
+    let mut h = parts_from_bodies();
+    let parts: Vec<(u64, u64)> = h.app.session.doc.occurrences.iter().map(|o| (o.component, o.id)).collect();
+    let (a, b) = (parts[0], parts[1]);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut check = |app: &SolveApp, what: &str| {
+        for (c, _) in &parts {
+            let tip = |id: &str| {
+                let item = context_menu::entries(app, &Target::Component { id: *c }).into_iter().find(|i| i.id == id);
+                item.map(|i| (i.enabled, i.tip))
+            };
+            if !app.session.doc.components.iter().any(|x| x.id == *c) || app.session.doc.links.contains_key(c) {
+                continue;
+            }
+            let why = app.session.extract_refusal(*c);
+            assert_eq!(tip("ui.extractComponent"), Some((why.is_none(), why.clone())), "{what}");
+            seen.extend(why);
+        }
+        let split = context_menu::entries(app, &Target::Component { id: 0 }).into_iter().find(|i| i.id == "ui.splitPartFiles").unwrap();
+        let why = crate::linked_source::split_refusal(app);
+        assert_eq!((split.enabled, split.tip), (why.is_none(), why), "{what}");
+    };
+    check(&h.app, "made");
+    let feature = h.app.session.doc.features[0].id;
+    let steps = [
+        ("component.rename", json!({"component": a.0, "name": "Lid"})),
+        // A cut of two parts at once: neither can go, for a reason that names the feature.
+        (
+            "solid.box",
+            json!({"length": 40, "width": 2, "height": 2, "corner": [-5, 4, 4], "operation": "cut", "targets": ["A", "B"], "name": "Slot"}),
+        ),
+        ("timeline.group", json!({"features": [feature], "name": "First"})),
+        ("edit.undo", json!({})),
+        ("edit.undo", json!({})),
+        ("edit.redo", json!({})),
+        ("body.rename", json!({"body": "A", "name": "Shell"})),
+        ("timeline.rollback", json!({"position": 2})),
+        ("timeline.rollback", json!({"position": 99})),
+        ("occurrence.move", json!({"occurrence": b.1, "translate": [0, 30, 0], "capture": false})),
+        ("component.capture_position", json!({})),
+        ("solid.fillet", json!({"body": "B", "edges": [[20, 30, 5]], "radius": 500})),
+        ("edit.undo", json!({})),
+        ("component.delete", json!({"component": a.0})),
+        ("edit.undo", json!({})),
+    ];
+    let mut refused = Vec::new();
+    for (id, p) in steps {
+        let ran = h.app.run(id, p);
+        refused.extend(ran.err());
+        check(&h.app, id);
+    }
+    // Changed in place, as some commands do.
+    let was = h.app.session.extract_refusal(b.0);
+    h.app.session.doc_mut().marker = Some(2);
+    assert_ne!(h.app.session.extract_refusal(b.0), was);
+    check(&h.app, "in place");
+    h.app.session.doc_mut().marker = None;
+    check(&h.app, "back in place");
+    // A check beside the window that finds a feature failing.
+    h.app.session.model.results[1].error = Some("no longer valid".into());
+    check(&h.app, "failing later");
+    h.app.session.model.results[1].error = None;
+    check(&h.app, "sound again");
+    // Another design in the window, with the same ids.
+    h.app.session.doc_mut().marker = Some(2);
+    check(&h.app, "not to be extracted");
+    let mut other = parts_from_bodies();
+    std::mem::swap(&mut h.app.session, &mut other.app.session);
+    check(&h.app, "another design");
+    // A design with a file can be split.
+    h.app.session.path = Some("parts.sc".into());
+    check(&h.app, "with a file");
+    assert!(seen.len() >= 3, "{seen:?}, {refused:?}");
+}
+
+/// Move finds its entry without building the menu: the same entry, for every placement.
+#[test]
+fn move_starts_from_the_entry_the_menu_shows() {
+    let mut h = parts_from_bodies();
+    let at: Vec<u64> = h.app.session.doc.occurrences.iter().map(|o| o.id).collect();
+    let parts: Vec<u64> = h.app.session.doc.occurrences.iter().map(|o| o.component).collect();
+    h.app.run("component.activate", json!({"component": parts[1]})).unwrap();
+    h.app.run("component.create", json!({"name": "Inner"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("occurrence.copy", json!({"occurrence": at[1], "translate": [0, 50, 0]})).unwrap();
+    h.app.run("occurrence.ground", json!({"occurrence": at[0], "grounded": true})).unwrap();
+    h.app.run("joint.rigid_group", json!({"occurrences": [at[1], at[2]]})).unwrap();
+    let doc = h.app.session.doc.clone();
+    let mut paths: Vec<Vec<u64>> = doc.occurrences.iter().filter(|o| o.parent == 0).map(|o| vec![o.id]).collect();
+    for top in paths.clone() {
+        let inside = doc.occurrences.iter().find(|o| Some(&o.id) == top.last()).unwrap().component;
+        paths.extend(doc.occurrences.iter().filter(|o| o.parent == inside).map(|o| vec![top[0], o.id]));
+    }
+    assert!(paths.iter().any(|p| p.len() == 2), "{paths:?}");
+    let mut offered = [0, 0];
+    for picked in [vec![], vec![paths[0].clone()], paths.clone()] {
+        h.app.session.selection = picked.iter().map(|path| solidcraft_engine::Sel::Occurrence { path: path.clone() }).collect();
+        for path in paths.iter().chain([&vec![9999]]) {
+            let menu = context_menu::items(&h.app, &Target::Occurrence { path: path.clone() }).into_iter().find(|i| i.id == "ui.moveOccurrence");
+            let alone = context_menu::move_occurrence_item(&h.app, path);
+            let of = |i: Option<&Item>| i.map(|i| (i.id.clone(), i.params.clone(), i.enabled));
+            assert_eq!(of(alone.as_ref()), of(menu.as_ref()), "{path:?} of {picked:?}");
+            offered[usize::from(alone.is_some_and(|i| i.enabled))] += 1;
+        }
+    }
+    assert!(offered.iter().all(|n| *n > 1), "on and off: {offered:?}");
 }

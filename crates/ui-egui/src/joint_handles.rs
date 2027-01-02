@@ -255,9 +255,7 @@ pub(crate) fn start(app: &mut SolveApp) {
     // Move opens the Move/Copy panel, on a jointed part too: the panel keeps it on its joint and
     // offers the handles (its Joint Handles button).
     if let Some(path) = selected_path(app)
-        && let Some(item) = crate::context_menu::items(app, &crate::context_menu::Target::Occurrence { path })
-            .into_iter()
-            .find(|i| i.id == "ui.moveOccurrence" && i.enabled)
+        && let Some(item) = crate::context_menu::move_occurrence_item(app, &path).filter(|i| i.enabled)
     {
         let picks = app.session.selection.clone();
         crate::context_menu::run_item(app, &item, Pos2::ZERO);
@@ -1257,8 +1255,9 @@ mod tests {
         h.frames(2);
         let item =
             crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport).into_iter().find(|i| i.id == "occurrence.move").unwrap();
-        // Named as the panel it opens for a part without joints, and as in the Browser (#33258).
-        assert_eq!(item.label, "Move/Copy");
+        // Named as the panel it opens for a part without joints (#33258), qualified so it is
+        // distinct from Move/Copy Face in the same menu (#45699).
+        assert_eq!(item.label, "Move/Copy Occurrence");
         crate::context_menu::run_item(&mut h.app, &item, Pos2::ZERO);
         h.frames(3);
         assert!(!visible(&h.app), "the context menu's Move opens the panel too");

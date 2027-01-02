@@ -158,10 +158,11 @@ fn near_reach(a: &Body, b: &Body) -> f64 {
 /// Whether two solids' exact faces come within their reach: [`NEAR_FRACTION`] of the smaller
 /// one's size plus both tolerances. Only the faces whose boxes come within the reach of a face
 /// box of the other body can (a face further than that from a box holding the other face is
-/// further from that face), and those are measured on their trimmed faces in one
-/// [`solidcraft_kernel::faces_closest`]. Only routes the pair: near, it is intersected without
-/// the exact contact test; otherwise, or when the faces cannot be measured, that test decides.
-/// Neither way clears a pair.
+/// further from that face), and those are asked on their trimmed faces in one
+/// [`solidcraft_kernel::faces_within`]. It asks only whether they come that near, never how
+/// near: the nearest distance of two long faces a thin even gap apart took over 25 minutes on a
+/// real assembly. Only routes the pair: near, it is intersected without the exact contact test;
+/// otherwise, or when the faces cannot be measured, that test decides. Neither way clears a pair.
 fn near_faces((a, boxes_a): (&Body, &[Aabb3]), (b, boxes_b): (&Body, &[Aabb3])) -> bool {
     let reach = near_reach(a, b);
     if !reach.is_finite() {
@@ -194,7 +195,7 @@ fn near_faces((a, boxes_a): (&Body, &[Aabb3]), (b, boxes_b): (&Body, &[Aabb3])) 
     if faces_a.is_empty() || faces_b.is_empty() {
         return false;
     }
-    matches!(solidcraft_kernel::faces_closest(a, &faces_a, b, &faces_b), Ok(Some(d)) if d.distance <= reach)
+    matches!(solidcraft_kernel::faces_within(a, &faces_a, b, &faces_b, reach), Ok(Some(true)))
 }
 
 /// Most pairs [`PairCache`] keeps; it starts over when full.
@@ -320,7 +321,8 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let use_envelopes = super::envelopes::use_envelopes(p, cmd)?;
     let ignore_engaged = super::thread_engagement::ignore_requested(p, cmd)?;
     let from_drill = super::thread_engagement::from_drill_requested(p, cmd)?;
-    let st = s.world_state()?;
+    // Where the design has its parts, also while an exploded view shows them apart.
+    let st = s.world_to_check()?;
     // A name that is no body is refused, as inspect.clearance refuses it. Dropped, a misspelled
     // body was never checked and the answer read as no interference (#9740).
     if let Some(n) = want.iter().chain(against.iter().flatten()).find(|n| st.body(n).is_none()) {

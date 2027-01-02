@@ -370,8 +370,8 @@ pub struct OffsetExecutive {
     /// operation beside a crossing edge, joined by the section of its curved face by a face
     /// beside it (`offset_geometry_creation.rs`, `opening_corner`).
     pub(super) opened_corners: BTreeSet<VertexId>,
-    /// Not upstream (WR-346): the original faces of an inset whose offset collapses (a
-    /// convex round thinner than the wall), mated across instead of offset
+    /// Not upstream (WR-346): the original faces whose offset collapses (a convex round
+    /// on an inset, a concave round on an outset), mated across instead of offset
     /// (`m_sCollapsedFaces`).
     pub(super) collapsed_faces: Vec<FaceId>,
     /// Not upstream (WR-346): for each of [`Self::collapsed_faces`], the signed distance its
@@ -389,6 +389,8 @@ pub struct OffsetExecutive {
     /// Not upstream (solidcraft#33240): the original vertices of a foot corner's patch that is
     /// taken out, each with the point of the offset where its mitre ends (`foot_corner`): on the
     /// floor's offset, or where the walls' offsets meet. Those only touch the mated faces there.
+    /// And the corners of a round's flat end that is used up, with the point its neighbours'
+    /// offsets meet in (`run_out_cap`, solidcraft#25734).
     pub(super) known_ends: BTreeMap<VertexId, crate::math::Point3>,
     /// Not upstream (solidcraft#40879): the original edges at the ends of the parts of a flat that
     /// close beside an open face, whose offsets have no length left ([`super::crossing_loops`]).
@@ -460,8 +462,7 @@ pub struct OffsetExecutive {
     pub(super) mated_edgeuses: BTreeSet<EdgeuseId>,
     /// Not upstream (#26099): in a local operation, the original edge uses whose offset
     /// closes to a point, and that point (`trim_extended_edge`); the gap search squeezes
-    /// their offset edges out (`squeeze_edges_closed_at_points`). In an inset
-    /// (tangency-labs/solidcore#3411), [`OffsetExecutive::squeeze_closed_inset_edges`] does.
+    /// their offset edges out (`squeeze_edges_closed_at_points`).
     pub(super) closed_edgeuses: BTreeMap<EdgeuseId, crate::math::Point3>,
     /// Not upstream: the source uses whose mated offset reached no neighbour's offset at
     /// either end (the trim took the drop of both its vertices): where both edges of a
@@ -1142,8 +1143,8 @@ impl OffsetExecutive {
         self.faceuse_to_faces.seconds(original)
     }
 
-    /// Not upstream (WR-346, `IsCollapsedFace`): whether original face `face` is an
-    /// inset face whose offset collapsed.
+    /// Not upstream (WR-346, `IsCollapsedFace`): whether original face `face` is a
+    /// face whose offset collapsed.
     pub fn is_collapsed_face(&self, face: FaceId) -> bool {
         self.collapsed_faces.contains(&face)
     }
@@ -1645,6 +1646,9 @@ impl OffsetExecutive {
                     unheld.insert(at.open);
                 }
             }
+        }
+        if !unheld.is_empty() {
+            kernel.flat_rims.note();
         }
         found.extend(
             cut_off
