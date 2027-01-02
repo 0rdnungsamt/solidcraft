@@ -1642,6 +1642,7 @@ pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
         equal_piece_by_place,
         continuous_pipe_seat,
         plate_face_history,
+        keeps_split_lines,
         network_face_history,
         edges_along,
         geometry_face_names,
@@ -1700,6 +1701,7 @@ pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *equal_piece_by_place == b.equal_piece_by_place
         && *continuous_pipe_seat == b.continuous_pipe_seat
         && *plate_face_history == b.plate_face_history
+        && *keeps_split_lines == b.keeps_split_lines
         && *network_face_history == b.network_face_history
         && *edges_along == b.edges_along
         && *geometry_face_names == b.geometry_face_names
