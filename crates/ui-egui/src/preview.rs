@@ -2891,7 +2891,7 @@ fn placed_mesh(m: &Mesh, place: &solidcraft_engine::doc::Mat) -> Mesh {
 }
 
 /// The parameters of the combine that a command makes or redefines, if it does.
-pub(crate) fn combine_params<'a>((command, p): &'a (String, Value)) -> Option<&'a Value> {
+pub(crate) fn combine_params((command, p): &(String, Value)) -> Option<&Value> {
     match command.as_str() {
         "solid.combine" => Some(p),
         "timeline.redefine" if p.get("command").and_then(Value::as_str) == Some("solid.combine") => p.get("params"),
