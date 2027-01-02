@@ -1600,7 +1600,8 @@ fn motion_study_card_resizes_and_remembers() {
     let first = scenario::rect_of("dialog:outer").unwrap();
     // The card docks right, so its free edge is the left one.
     let wide = drag(&mut h, "study:resize:side", egui::vec2(-120.0, 0.0));
-    assert!(near(wide.width(), first.width() + 120.0) && near(wide.height(), first.height()), "{first:?} -> {wide:?}");
+    // Its height is still automatic: a hint that wrapped may need a line less in the wider card.
+    assert!(near(wide.width(), first.width() + 120.0) && wide.height() <= first.height() + 1.5, "{first:?} -> {wide:?}");
     let tall = drag(&mut h, "study:resize:bottom", egui::vec2(0.0, 80.0));
     assert!(near(tall.height(), wide.height() + 80.0) && near(tall.width(), wide.width()), "{wide:?} -> {tall:?}");
     let both = drag(&mut h, "study:resize:corner", egui::vec2(-30.0, 40.0));
