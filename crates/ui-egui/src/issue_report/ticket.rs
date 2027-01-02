@@ -1051,14 +1051,20 @@ fn after_send(app: &mut SolveApp, ui: &mut Ui, id: u64, phase: Phase) -> bool {
         }
         Phase::Error { why, kept } => {
             ui_kit::text(ui, tr!("report.error_title"), ui_kit::Text::Heading("report.error_title"));
-            if kept {
-                // `why` is the system's or the network library's text, in whatever language it
-                // speaks (#45718): say it in ours first and keep theirs as the detail.
-                ui_kit::text(ui, tr!("report.unreachable"), ui_kit::Text::Error("report.error"));
+            // `why` is the system's, the network library's or the server's text, in whatever
+            // language it speaks (#45718): say it in ours first and keep theirs as the detail.
+            let ours = app.tickets.unsent.map(|unsent| match unsent {
+                tickets::Unsent::Unreachable => tr!("report.unreachable"),
+                tickets::Unsent::Busy => tr!("report.server_busy"),
+            });
+            if let Some(ours) = ours {
+                ui_kit::text(ui, ours, ui_kit::Text::Error("report.error"));
                 note(ui, "report.error_detail", &why);
-                note(ui, "report.kept", tr!("report.kept"));
             } else {
                 ui_kit::text(ui, &why, ui_kit::Text::Error("report.error"));
+            }
+            if kept {
+                note(ui, "report.kept", tr!("report.kept"));
             }
             ui.horizontal_wrapped(|ui| {
                 let r = ui_kit::button(ui, tr!("report.retry"), ui_kit::Button::Normal);
