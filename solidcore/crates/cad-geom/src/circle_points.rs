@@ -506,9 +506,9 @@ pub fn arc_cover(spans: &[(f64, f64)]) -> Option<f64> {
 /// A circle in space, to tell which points lie on it.
 #[derive(Clone, Copy, Debug)]
 pub struct SpaceCircle {
-    centre: Vec3,
-    normal: Vec3,
-    radius: f64,
+    pub(crate) centre: Vec3,
+    pub(crate) normal: Vec3,
+    pub(crate) radius: f64,
     /// How far off it a point still counts as on it: a millionth of its radius.
     pub tol: f64,
 }

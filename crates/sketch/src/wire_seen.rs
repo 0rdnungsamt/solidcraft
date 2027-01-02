@@ -2,13 +2,12 @@
 //! own through what it measures. The planes are `cad_geom::space_dimension`'s.
 
 use cad_geom::circle_points::onto_plane;
-use cad_geom::space_dimension::{angle_plane, foot_on_line, laid_flat, length_plane, middle_on};
+use cad_geom::space_dimension::{angle_plane, arc_plane, foot_on_line, laid_flat, length_plane, middle_on};
 use cad_values::{Plane, Vec2};
 
 use super::*;
 use crate::dims::DimFrame;
 use crate::model::{Constraint, ConstraintKind};
-use crate::wire::arc_sweep;
 
 /// A 3D dimension as it is drawn.
 #[derive(Clone, Debug)]
@@ -73,9 +72,8 @@ fn laid_out(c: &WireConstraint, at: &[Vec3], towards: Vec3) -> Option<(Plane, Di
             angle(laid_flat(line, plane.frame()?.1), line)
         }
         W::Radius { .. } | W::Diameter { .. } | W::ArcLength { .. } => {
-            let arc = arc_from_3_points(p(0)?, p(1)?, p(2)?)?;
-            let plane = Plane::new(arc.center, arc.start - arc.center, arc.normal.cross(arc.start - arc.center))?;
-            let (center, radius, sweep) = (Vec2::ZERO, arc.radius, arc_sweep(&arc));
+            let (plane, radius, sweep) = arc_plane(p(0)?, p(1)?, p(2)?)?;
+            let center = Vec2::ZERO;
             let frame = match c.kind {
                 W::ArcLength { .. } => DimFrame::ArcLength { center, radius, start: 0.0, sweep },
                 _ => DimFrame::Radial { center, radius, diameter: matches!(c.kind, W::Diameter { .. }), arc: Some((0.0, sweep)) },

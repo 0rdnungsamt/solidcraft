@@ -1,8 +1,11 @@
 //! The plane a dimension between points and lines in space is drawn on, so that it can be laid out
 //! there as a flat one: through what it measures, and turned to the eye where that leaves a choice.
 
+use std::f64::consts::TAU;
+
 use cad_values::{Plane, Vec2, Vec3};
 
+use crate::circle_points::SpaceCircle;
 use crate::det::DetMath;
 use crate::plane_geom::PlaneGeom;
 use crate::vec_geom::Vec3Geom;
@@ -60,6 +63,18 @@ pub fn laid_flat([from, to]: [Vec3; 2], normal: Vec3) -> [Vec3; 2] {
         normal.any_perp() * way.len()
     };
     [from, from + flat]
+}
+
+/// The circular arc from `start` through `through` to `end`: the plane it lies in, at its centre with
+/// x towards `start`, its radius, and its sweep from there, counter-clockwise (radians, 0 to 2π).
+/// `None` where the three lie on one line.
+#[must_use]
+pub fn arc_plane(start: Vec3, through: Vec3, end: Vec3) -> Option<(Plane, f64, f64)> {
+    let circle = SpaceCircle::through(start, through, end)?;
+    let out = start - circle.centre;
+    let plane = Plane::new(circle.centre, out, circle.normal.cross(out))?;
+    let to = plane.to_local(end);
+    Some((plane, circle.radius, to.y.det_atan2(to.x).rem_euclid(TAU)))
 }
 
 /// The point of the infinite line through `line` nearest `p`; its first point where its two are one.
@@ -142,6 +157,24 @@ mod tests {
         let (_, straight) = angle_plane([corner, corner + u], [corner, corner - u]).unwrap();
         assert!((straight - std::f64::consts::PI).abs() < 1e-12);
         assert!(angle_plane([corner, corner], [corner, corner + u]).is_none());
+    }
+
+    #[test]
+    fn an_arc_runs_from_x_through_its_middle_point() {
+        let c = Vec3::new(4.0, -2.0, 7.0);
+        let (x, y) = (Vec3::new(0.6, 0.0, 0.8), Vec3::Y);
+        let at =
+            |deg: f64| c + (x * deg.to_radians().det_cos() + y * deg.to_radians().det_sin()) * 5.0;
+        for (through, end) in [(40.0, 70.0), (100.0, 250.0), (-40.0, -70.0)] {
+            let (plane, radius, sweep) = arc_plane(at(0.0), at(through), at(end)).unwrap();
+            assert!(plane.origin.dist(c) < 1e-9 && (radius - 5.0).abs() < 1e-9);
+            assert!(
+                (sweep - end.abs().to_radians()).abs() < 1e-9,
+                "{sweep} for {end}"
+            );
+            assert!(plane.to_world(Vec2::new(5.0, 0.0)).dist(at(0.0)) < 1e-9);
+        }
+        assert!(arc_plane(c, c + x, c + x * 2.0).is_none());
     }
 
     #[test]
