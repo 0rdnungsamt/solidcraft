@@ -1638,7 +1638,7 @@ fn motion_study_card_keeps_a_width_for_its_table_and_none_along_the_bottom() {
         card()
     };
     let key = |h: &mut Harness, on: bool| {
-        let Some(Kind::Motion(Mo::MotionStudy { params, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the study") };
+        let Some(dialogs::Kind::Motion(Mo::MotionStudy { params, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the study") };
         params.clear();
         if on {
             params.push(solidcraft_engine::doc::motion::StudyParamKey { step: 0, name: "width".into(), value: "10 mm".into() });
