@@ -4724,6 +4724,9 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
     } else {
         colors
     };
+    // A Combine keeps its faces in wireframe, as in a design with nothing placed (`preview::build_scene`).
+    let combines = cmds.iter().any(|command| crate::preview::combine_params(command).is_some());
+    let colors = if combines && colors.wireframe() { Colors { style: 0, ..colors } } else { colors };
     let scene = if cmds.iter().all(|(id, _)| id.starts_with("joint.")) {
         WorldScene::JointMotion
     } else if cmds.iter().all(|(id, _)| id == "plugin.run") {

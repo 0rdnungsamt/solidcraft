@@ -2890,14 +2890,19 @@ fn placed_mesh(m: &Mesh, place: &solidcraft_engine::doc::Mat) -> Mesh {
     out
 }
 
+/// The parameters of the combine that a command makes or redefines, if it does.
+pub(crate) fn combine_params<'a>((command, p): &'a (String, Value)) -> Option<&'a Value> {
+    match command.as_str() {
+        "solid.combine" => Some(p),
+        "timeline.redefine" if p.get("command").and_then(Value::as_str) == Some("solid.combine") => p.get("params"),
+        _ => None,
+    }
+}
+
 /// The combine the commands make or redefine, if they do.
 fn combine_of(s: &Session, before: &ModelState, cmds: &[(String, Value)]) -> Option<Combine> {
-    cmds.iter().find_map(|(command, p)| {
-        let p = match command.as_str() {
-            "solid.combine" => p,
-            "timeline.redefine" if p.get("command").and_then(Value::as_str) == Some("solid.combine") => p.get("params")?,
-            _ => return None,
-        };
+    cmds.iter().find_map(|command| {
+        let p = combine_params(command)?;
         let mut tools = solidcraft_engine::params::string_list_or_default(p, "tools");
         if let Some(feats) = p.get("tool_features") {
             let refs: Vec<&Value> = match feats {
@@ -5857,6 +5862,37 @@ mod tests {
         let other = [("solid.box".to_string(), json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}))];
         let new = compute(&s, &other, Colors { style: 2, ..c }).unwrap();
         assert!(tris(&new, c.new_body) > 0 && lines(&new, c.edge) > 0);
+    }
+
+    /// In a design with a moved part, where previews are drawn on the placed model, Wireframe shows a hole
+    /// the same way, and a Combine keeps its faces there too.
+    #[test]
+    fn a_placed_designs_wireframe_preview_opens_a_hole_and_keeps_a_combines_faces() {
+        let mut s = session_of(&[
+            ("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"})),
+            ("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [35, 5, 15], "operation": "new", "body_name": "Tool"})),
+        ]);
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap();
+        let made = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.move", json!({"occurrence": made["occurrence"], "translate": [100, 0, 0], "capture": true}));
+        assert!(solidcraft_engine::frames::placed(&s));
+        let tris = |b: &Built| b.scene.tris.len();
+        let c = colors();
+        let wire = Colors { style: 2, ..c };
+        let hole = [("solid.hole".to_string(), json!({"position": [20, 15, 20], "diameter": 6, "depth": 8}))];
+        let (shaded, open) = (compute(&s, &hole, c).unwrap(), compute(&s, &hole, wire).unwrap());
+        assert!(tris(&open) > 0 && tris(&open) < tris(&shaded), "only the hole's faces");
+        for operation in ["join", "cut"] {
+            let combine = [("solid.combine".to_string(), json!({"target": "Block", "tools": ["Tool"], "operation": operation}))];
+            for plain in [false, true] {
+                let look = |c: Colors| if plain { Colors { tint_new: false, cut_tint: false, ..c } } else { c };
+                let (shaded, kept) = (compute(&s, &combine, look(c)).unwrap(), compute(&s, &combine, look(wire)).unwrap());
+                assert!(tris(&shaded) > 0);
+                assert_eq!((&kept.scene.tris, &kept.scene.lines), (&shaded.scene.tris, &shaded.scene.lines), "{operation}, plain {plain}");
+            }
+        }
     }
 
     /// Fillet and Chamfer show their result as any other feature does: no removed material in
