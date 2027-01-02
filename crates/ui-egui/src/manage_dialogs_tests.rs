@@ -1613,12 +1613,60 @@ fn motion_study_card_resizes_and_remembers() {
     let again = scenario::rect_of("dialog:outer").unwrap();
     assert!(near(again.width(), both.width()) && near(again.height(), both.height()), "{both:?} -> {again:?}");
 
-    for edge in ["study:resize:side", "study:resize:bottom"] {
+    let reset = |h: &mut Harness, edge: &str| {
         h.step(&json!({"click":{"handle":edge}, "double":true})).unwrap();
         h.frames(4);
-    }
-    let automatic = scenario::rect_of("dialog:outer").unwrap();
+        scenario::rect_of("dialog:outer").unwrap()
+    };
+    let side = reset(&mut h, "study:resize:side");
+    assert!(near(side.width(), first.width()) && near(side.height(), again.height()), "its width only: {again:?} -> {side:?}");
+    let automatic = reset(&mut h, "study:resize:bottom");
     assert!(near(automatic.width(), first.width()) && near(automatic.height(), first.height()), "{first:?} -> {automatic:?}");
+}
+
+/// A study's table has a dragged width of its own, so the one given to the card with no key yet does not
+/// squeeze it, nor the other way round. Along the bottom of a small window the card is as wide as the
+/// view, and only its height can be dragged.
+#[test]
+fn motion_study_card_keeps_a_width_for_its_table_and_none_along_the_bottom() {
+    use crate::dialogs_motion::Mo;
+    let card = || scenario::rect_of("dialog:outer").unwrap();
+    let drag = |h: &mut Harness, handle: &str, by: egui::Vec2| {
+        let from = scenario::rect_of(handle).unwrap().center();
+        h.step(&json!({"drag":[[from.x, from.y],[from.x + by.x, from.y + by.y]], "steps": 20})).unwrap();
+        h.frames(3);
+        card()
+    };
+    let key = |h: &mut Harness, on: bool| {
+        let Some(Kind::Motion(Mo::MotionStudy { params, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the study") };
+        params.clear();
+        if on {
+            params.push(solidcraft_engine::doc::motion::StudyParamKey { step: 0, name: "width".into(), value: "10 mm".into() });
+        }
+        h.frames(4);
+        card()
+    };
+    let near = |a: f32, b: f32| (a - b).abs() <= 1.5;
+    let mut h = fixture();
+    h.app.start("motion.study");
+    h.frames(4);
+    let empty = drag(&mut h, "study:resize:side", egui::vec2(-60.0, 0.0));
+    let table = key(&mut h, true);
+    assert!(table.width() > empty.width() * 1.5, "the table takes its wide form: {empty:?} -> {table:?}");
+    let wider = drag(&mut h, "study:resize:side", egui::vec2(-80.0, 0.0));
+    assert!(near(wider.width(), table.width() + 80.0), "{table:?} -> {wider:?}");
+    assert!(near(key(&mut h, false).width(), empty.width()) && near(key(&mut h, true).width(), wider.width()), "each its own");
+
+    key(&mut h, false);
+    h.call("ui.resize", json!({"width":480,"height":900}));
+    h.frames(8);
+    let low = card();
+    assert!(low.width() > 480.0 * 0.8, "as wide as the view: {low:?}");
+    drag(&mut h, "study:resize:corner", egui::vec2(-50.0, 0.0));
+    assert!(near(card().width(), low.width()), "{low:?} -> {:?}", card());
+    h.call("ui.resize", json!({"width":1600,"height":1200}));
+    h.frames(8);
+    assert!(near(card().width(), empty.width()), "the width it was given: {empty:?} -> {:?}", card());
 }
 
 /// The Configurations card resizes by its edges and remembers it; a column's header divider sets

@@ -679,7 +679,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             },
             |ui| apply_live_checkbox(ui, &mut live_choice, held_status.as_deref()),
         );
-        resize = SIZE.edges(ui, side, panel.last_body_scrollbar(ui.ctx()));
+        resize = SIZE.edges(ui, side, panel.last_body_scrollbar(ui.ctx()), false);
     });
     if live_choice != live {
         crate::prefs::remember_send_choice(app, |p| p.parameters_apply_live = live_choice);

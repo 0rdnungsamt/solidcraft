@@ -22,9 +22,10 @@ impl CardSize {
         ctx.data_mut(|m| m.get_persisted(egui::Id::unique(self.height))).filter(|h: &f32| h.is_finite())
     }
 
-    /// The card's resize edges, read inside its window after the body is drawn.
-    pub fn edges(&self, ui: &mut egui::Ui, side: crate::frame::Side, scrollbar: Option<egui::Rect>) -> Resize {
-        edges(ui, self.handle, side, scrollbar)
+    /// The card's resize edges, read inside its window after the body is drawn. One that is as wide as
+    /// its view (`spans_view`), along the bottom of a small window, has its height to drag only.
+    pub fn edges(&self, ui: &mut egui::Ui, side: crate::frame::Side, scrollbar: Option<egui::Rect>, spans_view: bool) -> Resize {
+        edges(ui, self.handle, side, scrollbar, spans_view)
     }
 
     /// Keep what the edges asked for: `width` is the width the card's panel was given on this
@@ -100,7 +101,7 @@ pub(crate) enum Resize {
 /// and the corner between them. The header stays the title drag area. When the free edge is the
 /// right one and the body scrolls, `scrollbar` is the body viewport whose right edge carries the
 /// scrollbar: the side grip skips that span so scrollbar drags still scroll (#13422 review).
-fn edges(ui: &mut egui::Ui, handle: &str, side: crate::frame::Side, scrollbar: Option<egui::Rect>) -> Resize {
+fn edges(ui: &mut egui::Ui, handle: &str, side: crate::frame::Side, scrollbar: Option<egui::Rect>, spans_view: bool) -> Resize {
     let t = solidcraft_theme::Tokens::get();
     let card = ui.min_rect();
     let grip = t.space_6;
@@ -122,7 +123,7 @@ fn edges(ui: &mut egui::Ui, handle: &str, side: crate::frame::Side, scrollbar: O
         egui::CursorIcon::ResizeVertical,
         Axes { width: false, height: true },
     )];
-    if side_top < card.bottom() - grip * 2.0 {
+    if !spans_view && side_top < card.bottom() - grip * 2.0 {
         edges.push((
             "side",
             egui::Rect::from_x_y_ranges(x_edge, side_top..=card.bottom() - grip * 2.0),
@@ -133,8 +134,12 @@ fn edges(ui: &mut egui::Ui, handle: &str, side: crate::frame::Side, scrollbar: O
     edges.push((
         "corner",
         egui::Rect::from_x_y_ranges(corner_x, card.bottom() - grip * 2.0..=card.bottom()),
-        if free_left { egui::CursorIcon::ResizeNeSw } else { egui::CursorIcon::ResizeNwSe },
-        Axes { width: true, height: true },
+        match (spans_view, free_left) {
+            (true, _) => egui::CursorIcon::ResizeVertical,
+            (false, true) => egui::CursorIcon::ResizeNeSw,
+            (false, false) => egui::CursorIcon::ResizeNwSe,
+        },
+        Axes { width: !spans_view, height: true },
     ));
     let mut out = Resize::None;
     for (name, rect, cursor, axes) in edges {

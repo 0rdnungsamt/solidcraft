@@ -9799,6 +9799,10 @@ const CONFIGURATIONS_SIZE: crate::card_resize::CardSize =
 const MOTION_STUDY_SIZE: crate::card_resize::CardSize =
     crate::card_resize::CardSize { width: "sc_motion_study_width", height: "sc_motion_study_height", handle: "study" };
 
+/// The same while the study has keys: its table takes a wider card, with a dragged width of its own.
+const MOTION_STUDY_TABLE_SIZE: crate::card_resize::CardSize =
+    crate::card_resize::CardSize { width: "sc_motion_study_table_width", ..MOTION_STUDY_SIZE };
+
 /// The width a dialog's card asks for: the managers' wider form, a study's table, Frame Member's
 /// corner rows, Equation Curve's formulas, or a card.
 pub(crate) fn card_width(d: &Dialog) -> f32 {
@@ -10224,7 +10228,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // edges, like the Parameters card.
     let sized = match &d.kind {
         Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. }) => Some(CONFIGURATIONS_SIZE),
-        Kind::Motion(crate::dialogs_motion::Mo::MotionStudy { .. }) => Some(MOTION_STUDY_SIZE),
+        Kind::Motion(study @ crate::dialogs_motion::Mo::MotionStudy { .. }) => {
+            Some(if study.shows_table() { MOTION_STUDY_TABLE_SIZE } else { MOTION_STUDY_SIZE })
+        }
         _ => None,
     };
     let body_height = if weld { Some(vp.height()) } else { sized.as_ref().and_then(|size| size.height(ctx)) };
@@ -10383,7 +10389,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             if let Some(size) = &sized
                 && !collapsed
             {
-                resize = size.edges(ui, side, host.panel.last_body_scrollbar(ui.ctx()));
+                resize = size.edges(ui, side, host.panel.last_body_scrollbar(ui.ctx()), along_bottom);
             }
             d.collapsed = collapsed;
             cancel |= closed;
