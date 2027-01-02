@@ -3036,27 +3036,26 @@ fn weld_part_looks(p: &solidcraft_engine::Preview, cmds: &[(String, Value)]) -> 
 /// What of a body [`build_scene`] draws: its faces, its edges, and its edges behind the model.
 struct PosedStyle {
     faces: bool,
+    /// The faces the feature makes, where `faces` is off.
+    made: bool,
     edges: bool,
     hidden_edges: bool,
 }
 
 impl PosedStyle {
     /// A part a joint poses (`motion`) in the view's display style (`c.style`), as
-    /// `viewport::body_scene` draws bodies; any other preview's body with its faces and edges.
+    /// `viewport::body_scene` draws bodies. A body a feature changes (`changed`) follows the style in
+    /// wireframe only: its edges, and the faces the feature makes, so a hole is seen inside the part
+    /// (#46842). Any other preview's body has its faces and edges.
     /// In wireframe a mesh with no edge to draw (a sphere) keeps its faces, so it never vanishes.
-    fn of(motion: bool, c: Colors, mesh: &Mesh) -> PosedStyle {
-        if !motion {
-            return PosedStyle { faces: true, edges: true, hidden_edges: false };
-        }
+    fn of(motion: bool, changed: bool, c: Colors, mesh: &Mesh) -> PosedStyle {
+        let shaded = PosedStyle { faces: true, made: true, edges: true, hidden_edges: false };
+        let no_edges = || !mesh.edges.iter().enumerate().any(|(ei, e)| e.len() > 1 && mesh.edge_visible(ei));
         match c.style {
-            1 => PosedStyle { faces: true, edges: false, hidden_edges: false },
-            2 => PosedStyle {
-                faces: !mesh.edges.iter().enumerate().any(|(ei, e)| e.len() > 1 && mesh.edge_visible(ei)),
-                edges: true,
-                hidden_edges: false,
-            },
-            3 => PosedStyle { faces: true, edges: true, hidden_edges: true },
-            _ => PosedStyle { faces: true, edges: true, hidden_edges: false },
+            2 if motion || changed => PosedStyle { faces: no_edges(), made: !motion, ..shaded },
+            1 if motion => PosedStyle { edges: false, ..shaded },
+            3 if motion => PosedStyle { hidden_edges: true, ..shaded },
+            _ => shaded,
         }
     }
 }
@@ -3205,7 +3204,7 @@ fn build_scene(
         let capped = glass && a.is_closed() && looks.contains_key(&a.name);
         // A part a joint poses is drawn in the view's display style, as the view draws it before
         // and after (#32861); a feature's preview keeps its faces and edges.
-        let style = PosedStyle::of(motion, c, &am);
+        let style = PosedStyle::of(motion, old.is_some() && combine.is_none(), c, &am);
         // The new faces' tint, which a section's cut does not take: it is the body's colour
         // wherever the view ray leaves the body.
         let new_col = if cut {
@@ -3216,8 +3215,11 @@ fn build_scene(
             None
         };
         let new_col = new_col.filter(|_| new_face.contains(&true)).map(|col| sc.color_cut_as(col, kept));
-        for (t, f) in am.triangles.iter().zip(&am.tri_face).filter(|_| style.faces) {
+        for (t, f) in am.triangles.iter().zip(&am.tri_face) {
             let new = new_face.get(*f as usize).copied().unwrap_or(false);
+            if !(style.faces || style.made && new) {
+                continue;
+            }
             let col = match new_col {
                 Some(tinted) if new => tinted,
                 Some(_) | None => kept,
@@ -5599,7 +5601,8 @@ mod tests {
     /// display style, though the view draws that part in the style before and after. Now it
     /// follows the style: Shaded has no edges, Wireframe no faces and its edges in the wireframe
     /// colour, and Shaded with Hidden Edges also the edges behind the model. A feature's preview
-    /// keeps its faces and edges.
+    /// keeps its faces and edges, but for the wireframe: there it has the faces it makes and the
+    /// wireframe's edges (#46842).
     #[test]
     fn a_part_a_joint_poses_is_drawn_in_the_views_display_style() {
         let mut a = solidcraft_engine_app::session();
@@ -5632,7 +5635,8 @@ mod tests {
             assert_eq!(drawn(&posed), expected, "style {style}");
         }
         for style in 0..=5 {
-            assert_eq!(drawn(&build(&before, &after, Colors { style, ..c })), (true, true, false, false), "a feature's preview in style {style}");
+            let expected = (true, style != 2, style == 2, false);
+            assert_eq!(drawn(&build(&before, &after, Colors { style, ..c })), expected, "a feature's preview in style {style}");
         }
     }
 
@@ -5829,6 +5833,30 @@ mod tests {
             assert!((y + 20.0).abs() <= 4.0 + 1e-3 && (30.0 - z) <= 4.0 + 1e-3, "red away from the round at y {y} z {z}");
         }
         assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0, "the rest of the part, and the boss, as themselves");
+    }
+
+    /// #46842: with Hole open, Wireframe draws the part by its edges and only the hole's own faces, so its
+    /// depth is seen inside the part; without the tint for new and cut faces, the edges alone. A new body
+    /// is drawn whole, as in the other styles.
+    #[test]
+    fn a_hole_preview_in_wireframe_shows_the_hole_inside_the_part() {
+        let s = session_of(&[("solid.box", json!({"length": 40, "width": 30, "height": 20}))]);
+        let hole = [("solid.hole".to_string(), json!({"position": [20, 15, 20], "diameter": 6, "depth": 8}))];
+        let tris = |b: &Built, col| count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, col);
+        let lines = |b: &Built, col| count(&b.scene, &b.scene.lines, crate::gpu::LINE_SIZE, col);
+        let c = colors();
+        let shaded = compute(&s, &hole, c).unwrap();
+        let wire = compute(&s, &hole, Colors { style: 2, ..c }).unwrap();
+        assert!(tris(&shaded, c.body) > 0 && tris(&shaded, cut_face(c)) > 0);
+        assert_eq!(tris(&wire, c.body), 0, "the part's own faces are not drawn");
+        assert_eq!(tris(&wire, cut_face(c)), tris(&shaded, cut_face(c)), "the hole's are");
+        assert!(lines(&wire, c.wire_edge) > 0 && lines(&wire, c.edge) == 0, "in the wireframe's ink");
+        assert_eq!(wire.replaced, ["Body1"], "the view leaves out the part as it was");
+        let plain = compute(&s, &hole, Colors { style: 2, tint_new: false, cut_tint: false, ..c }).unwrap();
+        assert!(plain.scene.tris.is_empty() && lines(&plain, c.wire_edge) > 0);
+        let other = [("solid.box".to_string(), json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}))];
+        let new = compute(&s, &other, Colors { style: 2, ..c }).unwrap();
+        assert!(tris(&new, c.new_body) > 0 && lines(&new, c.edge) > 0);
     }
 
     /// Fillet and Chamfer show their result as any other feature does: no removed material in
