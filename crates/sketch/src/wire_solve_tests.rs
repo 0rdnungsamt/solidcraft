@@ -2334,7 +2334,7 @@ fn a_3d_dimension_is_laid_out_at_its_size() {
         let mut one = sk.clone();
         one.add_wire_dimension(kind.clone(), None, true).unwrap();
         for towards in [v(0.3, -0.8, 0.5), v(-1.0, 0.0, 0.0), v(0.0, 0.0, 1.0)] {
-            let seen = one.seen_wire_dimensions(towards);
+            let seen = one.seen_wire_dimensions(|_| towards);
             let [s] = &seen[..] else { panic!("{kind:?}: {seen:?}") };
             let drawn = match s.frame {
                 DimFrame::Linear { p0, p1, dir } => (p1 - p0).dot(dir).abs(),

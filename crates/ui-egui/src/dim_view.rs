@@ -1939,7 +1939,10 @@ fn make_driving(app: &mut SolveApp, constraint: &str, typed: &str) -> Result<ser
             let param = app
                 .session
                 .active_sketch
-                .and_then(|sketch| app.session.doc.sketch(sketch).ok()?.constraints.iter().find(|c| c.id == constraint)?.param.clone())
+                .and_then(|sketch| {
+                    let params = app.session.doc.sketch(sketch).ok()?.dimension_param_ids();
+                    params.into_iter().find(|(id, _)| *id == constraint).map(|(_, param)| param.to_string())
+                })
                 .ok_or("The dimension value is unavailable")?;
             change_value(app, &param, typed)
         });
@@ -3376,9 +3379,10 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
 
 /// The dimensions of the open sketch's 3D curves as the view draws them, its eye `towards` them. They
 /// are laid out where the sketch is solved, as their axes and planes are its component's, and then
-/// placed as the component is.
+/// placed as the component is; those of curves fixed in the world are there already.
 pub(crate) fn spatial_dimensions(app: &SolveApp, towards: cad_values::Vec3) -> Vec<solidcraft_engine::sketch::SeenWireDimension> {
     use solidcraft_engine::doc::{apply_point, apply_vector, mat_inverse};
+    use solidcraft_engine::sketch::WireSpace;
     let state = app.session.model.state();
     let Some(solved) = app.session.active_sketch.and_then(|id| state.sketch(id)) else { return Vec::new() };
     if solved.sketch.wire_constraints.is_empty() {
@@ -3386,8 +3390,11 @@ pub(crate) fn spatial_dimensions(app: &SolveApp, towards: cad_values::Vec3) -> V
     }
     let frame = app.session.active_component_frame();
     let Some(back) = mat_inverse(&frame) else { return Vec::new() };
-    let mut seen = solved.sketch.seen_wire_dimensions(apply_vector(&back, towards));
-    for s in &mut seen {
+    let mut seen = solved.sketch.seen_wire_dimensions(|space| match space {
+        WireSpace::Component => apply_vector(&back, towards),
+        WireSpace::World => towards,
+    });
+    for s in seen.iter_mut().filter(|s| s.space == WireSpace::Component) {
         s.plane.origin = apply_point(&frame, s.plane.origin);
         s.plane.x = apply_vector(&frame, s.plane.x);
         s.plane.y = apply_vector(&frame, s.plane.y);

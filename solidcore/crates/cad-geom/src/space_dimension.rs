@@ -67,10 +67,11 @@ pub fn laid_flat([from, to]: [Vec3; 2], normal: Vec3) -> [Vec3; 2] {
 
 /// The circular arc from `start` through `through` to `end`: the plane it lies in, at its centre with
 /// x towards `start`, its radius, and its sweep from there, counter-clockwise (radians, 0 to 2π).
-/// `None` where the three lie on one line.
+/// `None` where the three lie on one line, which they do not yet where `through` is only very near
+/// an end.
 #[must_use]
 pub fn arc_plane(start: Vec3, through: Vec3, end: Vec3) -> Option<(Plane, f64, f64)> {
-    let circle = SpaceCircle::through(start, through, end)?;
+    let circle = SpaceCircle::through_apart(start, through, end, 1e-9)?;
     let out = start - circle.centre;
     let plane = Plane::new(circle.centre, out, circle.normal.cross(out))?;
     let to = plane.to_local(end);
@@ -175,6 +176,11 @@ mod tests {
             assert!(plane.to_world(Vec2::new(5.0, 0.0)).dist(at(0.0)) < 1e-9);
         }
         assert!(arc_plane(c, c + x, c + x * 2.0).is_none());
+        // Its middle point pulled almost onto its end: still the half circle it was.
+        let end = Vec3::new(-10.0, 0.0, 0.0);
+        let (plane, radius, sweep) = arc_plane(-end, end + Vec3::Y * 1e-6, end).unwrap();
+        assert!(plane.origin.len() < 1e-6 && (radius - 10.0).abs() < 1e-6);
+        assert!((sweep - std::f64::consts::PI).abs() < 1e-6, "{sweep}");
     }
 
     #[test]

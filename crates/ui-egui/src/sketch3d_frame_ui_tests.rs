@@ -1875,6 +1875,37 @@ fn a_3d_dimension_is_drawn_and_edited_in_place() {
     h.frames(3);
     assert!(crate::dim_view::text_at(&angle).is_none());
     assert!(crate::dim_view::text_at(&rise).is_some());
+    let sk = h.app.session.doc.sketch(sketch).unwrap();
+    assert_eq!(sk.wires.iter().map(|w| &w.id).collect::<Vec<_>>(), [&a, &b], "both lines stay");
+    assert_eq!(sk.wire_constraints.iter().filter(|c| c.kind.is_dimension()).count(), 2);
+}
+
+/// A driven 3D dimension takes a typed value as a flat one does: it becomes driving.
+#[test]
+fn a_driven_3d_dimension_drives_once_a_value_is_typed() {
+    let (mut h, sketch) = box_and_3d_sketch("Driven3d");
+    let line = h.app.run("sketch.line3d", json!({"points":[[6, 9, 14], [37, 9, 14]]})).unwrap()["curves"][0].clone();
+    let made = h.app.run("sketch.dimension", json!({"entities": [line]})).unwrap();
+    h.app.run("sketch.toggle_driven", json!({"constraint": made["constraint"], "driven": true})).unwrap();
+    h.app.session.selection.clear();
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+    let dimension = |h: &crate::scenario::Harness| {
+        let sk = h.app.session.doc.sketch(sketch).unwrap();
+        (sk.wire_constraints[0].clone(), sk.wires[0].fit[0].dist(sk.wires[0].fit[1]))
+    };
+    let (driven, _) = dimension(&h);
+    assert!(driven.driven);
+    let at = crate::dim_view::text_at(&driven.id).expect("its value is drawn");
+    h.step(&json!({"click":[at.x, at.y], "double":true})).unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::editing());
+    h.step(&json!({"text":"43"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    let (now, reach) = dimension(&h);
+    assert!(!now.driven && (reach - 43.0).abs() < 1e-6, "{now:?}, {reach} long: {:?}", h.app.status);
 }
 
 /// In a component that is turned and moved, a 3D dimension along an axis measures along the component's
@@ -1902,6 +1933,17 @@ fn a_3d_dimension_follows_its_turned_component() {
     assert!(s.plane.to_world(p0).dist(ends[0]) < 1e-9 && s.plane.to_world(p1).dist(ends[1]) < 1e-9, "{s:?} at {ends:?}");
     assert!(((p1 - p0).dot(dir).abs() - along.abs()).abs() < 1e-9 && along.abs() > 5.0, "{s:?}, {along} along Z");
     assert!(s.plane.normal().dot(h.app.cam.back()) > 0.0, "it faces the eye");
+
+    // One of a line from before lines followed their component stays with it, in the world.
+    let at = [Vec3::new(3.0, 5.0, 8.0), Vec3::new(21.0, 9.0, 13.0)];
+    let fixed = h.app.session.doc_mut().sketch_mut(sketch).unwrap().add_drawn_wire(&at).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":[fixed], "type":"distance_z"})).unwrap();
+    h.frames(3);
+    let seen = crate::dim_view::spatial_dimensions(&h.app, h.app.cam.back());
+    let [_, s] = &seen[..] else { panic!("two dimensions: {seen:?}") };
+    let DimFrame::Linear { p0, p1, dir } = s.frame else { panic!("{:?}", s.frame) };
+    assert!(s.plane.to_world(p0).dist(at[0]) < 1e-9 && s.plane.to_world(p1).dist(at[1]) < 1e-9, "{s:?}");
+    assert!(((p1 - p0).dot(dir).abs() - 5.0).abs() < 1e-9 && s.plane.normal().dot(h.app.cam.back()) > 0.0, "{s:?}");
 }
 
 #[test]

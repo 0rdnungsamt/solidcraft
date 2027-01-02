@@ -517,11 +517,17 @@ impl SpaceCircle {
     /// The circle through three points, `None` where they lie on one line.
     #[must_use]
     pub fn through(a: Vec3, b: Vec3, c: Vec3) -> Option<SpaceCircle> {
+        Self::through_apart(a, b, c, 1e-6)
+    }
+
+    /// The circle through three points, `None` where the ways from `a` to the other two differ in
+    /// direction by no more than `least` (the sine of the angle between them).
+    pub(crate) fn through_apart(a: Vec3, b: Vec3, c: Vec3, least: f64) -> Option<SpaceCircle> {
         let (u, v) = (b - a, c - a);
         let n = u.cross(v);
         let square = n.len2();
         // (written so that a NaN is no circle either)
-        if square.is_nan() || square <= u.len2() * v.len2() * 1e-12 {
+        if square.is_nan() || square <= u.len2() * v.len2() * (least * least) {
             return None;
         }
         let centre = a + (v.cross(n) * u.len2() + n.cross(u) * v.len2()) / (2.0 * n.len2());

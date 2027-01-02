@@ -6,6 +6,7 @@ use cad_geom::space_dimension::{angle_plane, arc_plane, foot_on_line, laid_flat,
 use cad_values::{Plane, Vec2};
 
 use super::*;
+use crate::WireSpace;
 use crate::dims::DimFrame;
 use crate::model::{Constraint, ConstraintKind};
 
@@ -18,25 +19,29 @@ pub struct SeenWireDimension {
     /// The plane it is laid out on, and what it measures there.
     pub plane: Plane,
     pub frame: DimFrame,
+    /// What its plane's coordinates are in, as the curves it measures.
+    pub space: WireSpace,
     /// The lines its extension lines may start from, as [`crate::dim_reach`]'s.
     pub reach: [Option<(Vec2, Vec2)>; 2],
-    /// The middle of the sketch's drawn 3D curves, which the value keeps clear of.
+    /// The middle of the sketch's 3D curves drawn in that space, which the value keeps clear of.
     pub away: Vec2,
 }
 
 impl Sketch {
-    /// The 3D dimensions as they are drawn, seen with the eye `towards` them: a length's plane turns
-    /// to face it. One whose geometry measures nothing now (an arc pulled straight) is left out.
-    pub fn seen_wire_dimensions(&self, towards: Vec3) -> Vec<SeenWireDimension> {
+    /// The 3D dimensions as they are drawn, seen with the eye `towards` them (the way to it in each
+    /// space): a length's plane turns to face it. One whose geometry measures nothing now (an arc pulled straight) is left out.
+    pub fn seen_wire_dimensions(&self, towards: impl Fn(WireSpace) -> Vec3) -> Vec<SeenWireDimension> {
         if !self.wire_constraints.iter().any(|c| c.kind.is_dimension()) {
             return Vec::new();
         }
         let ids = Ids::of(self);
-        let drawn: Vec<Vec3> = self.wires.iter().flat_map(|w| w.fit.iter().copied()).collect();
         let seen = |c: &WireConstraint| {
-            let (plane, frame, reach) = laid_out(c, &self.operand_positions(&ids, &c.kind)?, towards)?;
-            let away = middle_on(&plane, drawn.iter().copied());
-            Some(SeenWireDimension { shown: as_planar(c)?, plane, frame, reach, away })
+            // (a constraint's curves are all in one space)
+            let space = c.kind.wires().iter().find_map(|id| ids.wires.get(id)).map_or(WireSpace::Component, |w| w.space);
+            let (plane, frame, reach) = laid_out(c, &self.operand_positions(&ids, &c.kind)?, towards(space))?;
+            let drawn = self.wires.iter().filter(|w| w.space == space).flat_map(|w| w.fit.iter().copied());
+            let away = middle_on(&plane, drawn);
+            Some(SeenWireDimension { shown: as_planar(c)?, plane, frame, space, reach, away })
         };
         self.wire_constraints.iter().filter_map(seen).collect()
     }
