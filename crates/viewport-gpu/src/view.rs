@@ -3770,6 +3770,8 @@ impl Batches {
         self.resident.retain(|k, _| live.contains(k.as_slice()));
         self.chunk_colors.retain(|k, _| live.contains(k.as_slice()));
         let mut out = Vec::with_capacity(chunks.len());
+        // Evaluated together after the loop: a pass for each was too many for Metal (#45546).
+        let mut fresh: Vec<Arc<crate::GpuMesh>> = Vec::new();
         for (chunk, k) in chunks.iter().zip(chunk_keys) {
             if upload_refused() {
                 break;
@@ -3786,8 +3788,8 @@ impl Batches {
                     match tess.prepare_many(&plans) {
                         Ok(m) => {
                             self.uploads.evaluated += plans.iter().map(|p| p.vertex_count() as u64).sum::<u64>();
-                            tess.record(encoder, &m);
                             let m = Arc::new(m);
+                            fresh.push(m.clone());
                             self.resident.insert(k.clone(), (chunk.iter().map(|b| b.plan.clone()).collect(), m.clone()));
                             m
                         }
@@ -3826,8 +3828,16 @@ impl Batches {
                 out.push(PlannedDraw { mesh, colors, class, closed, plans: k });
             }
         }
+        tess.record_all(encoder, fresh.iter().map(|m| &**m));
         out
     }
+}
+
+/// The groups a new scene of `bodies` is evaluated in, recorded in `encoder`.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn evaluated_for_tests(tess: &crate::TessGpu, encoder: &mut wgpu::CommandEncoder, bodies: &[PlannedBody]) -> Vec<Arc<crate::GpuMesh>> {
+    let drawn = Batches::default().planned(tess.device(), tess.queue(), tess, encoder, bodies, None);
+    drawn.into_iter().map(|d| d.mesh).collect()
 }
 
 /// Where a section's crossing count starts (`Cut::count`): half the stencil's range, so a count
@@ -10696,6 +10706,59 @@ mod glass_tests {
         read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         device.poll(wgpu::PollType::wait_indefinitely()).ok();
         read.slice(..).get_mapped_range().map(|b| b.to_vec()).unwrap_or_default()
+    }
+
+    /// `side` x `side` flat squares in colours of their own, over the whole picture: solids and
+    /// open bodies in turn, so that each is a group of its own ([`Batches::planned`]).
+    fn squares(side: u8) -> GpuScene {
+        use crate::tests::{Plan, Surface};
+        let mut scene = GpuScene::default();
+        let size = 20.0 / f64::from(side);
+        for i in 0..u32::from(side).pow(2) {
+            let (x, y) = ((i % u32::from(side)) as u8, (i / u32::from(side)) as u8);
+            let origin = Vec3::new(f64::from(x) * size - 10.0, f64::from(y) * size - 10.0, 0.0);
+            let surfaces = vec![Surface::Plane { origin, du: Vec3::new(size, 0.0, 0.0), dv: Vec3::new(0.0, size, 0.0) }];
+            let uv = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+            let faces = vec![cad_mesh::FacePlan { surface: Some(0), uv, triangles: vec![[0, 1, 2], [0, 2, 3]], ..Default::default() }];
+            let color = scene.color([x * 5, y * 5, 40, 255]);
+            let plan = Arc::new(Plan { surfaces, faces });
+            scene.planned.push(PlannedBody { plan, face_colors: vec![color], class: TriClass::Opaque, closed: i % 2 == 0 });
+        }
+        scene
+    }
+
+    /// The groups of a design are evaluated in one compute pass however many they are, and drawn
+    /// as with a pass for each. On Metal more than about 2,000 passes lost the device (#45546).
+    #[test]
+    fn body_groups_evaluated_in_one_pass_look_the_same_as_with_a_pass_each() {
+        let tess = match crate::TessGpu::headless(crate::test_env::policy()) {
+            Ok(tess) => tess,
+            Err(e) => {
+                crate::test_env::skip_unless_required(crate::test_env::required(), &e);
+                return;
+            }
+        };
+        let (device, queue) = (tess.device().clone(), tess.queue().clone());
+        let depth = crate::depth_format(&device, true);
+        let target = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: Some(depth), samples: 1, tess: true, oit: false, edges: false };
+        // With a pass each, 48 x 48 groups would lose the device on Metal.
+        for side in [8u8, 40] {
+            let scene = squares(side);
+            let picture = |a_pass_each: bool| {
+                let before = crate::PASSES.get();
+                crate::A_PASS_EACH.set(a_pass_each);
+                let mut renderer = Renderer::new(&device, target, Some(tess.clone()));
+                let drawn = render_frame(&mut renderer, &device, &queue, &test_frame(scene.clone(), 1.0), true);
+                crate::A_PASS_EACH.set(false);
+                (drawn, crate::PASSES.get() - before)
+            };
+            let ((together, one), (apart, many)) = (picture(false), picture(true));
+            assert_eq!((one, many), (1, u32::from(side).pow(2)), "compute passes");
+            assert!(apart == together, "the pictures of {many} groups differ");
+            assert!(together.chunks(4).all(|p| p != [255; 4]), "the bodies cover the white background");
+            let colors: std::collections::HashSet<&[u8]> = together.chunks(4).collect();
+            assert!(colors.len() >= 64, "each body has its colour: {} colours", colors.len());
+        }
     }
 
     /// A frame showing `scene` at a fixed view, `ssaa` times the viewport's pixels each way.
