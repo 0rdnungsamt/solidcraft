@@ -1583,6 +1583,43 @@ fn card_resize_edges_follow_slow_and_fast_drags() {
     }
 }
 
+/// The Motion Study card resizes by its side, bottom and corner, opens at the size it was given,
+/// and a double-click on an edge returns that size to automatic (#46637).
+#[test]
+fn motion_study_card_resizes_and_remembers() {
+    let drag = |h: &mut Harness, handle: &str, by: egui::Vec2| {
+        let from = scenario::rect_of(handle).unwrap().center();
+        h.step(&json!({"drag":[[from.x, from.y],[from.x + by.x, from.y + by.y]], "steps": 20})).unwrap();
+        h.frames(3);
+        scenario::rect_of("dialog:outer").unwrap()
+    };
+    let near = |a: f32, b: f32| (a - b).abs() <= 1.5;
+    let mut h = fixture();
+    h.app.start("motion.study");
+    h.frames(4);
+    let first = scenario::rect_of("dialog:outer").unwrap();
+    // The card docks right, so its free edge is the left one.
+    let wide = drag(&mut h, "study:resize:side", egui::vec2(-120.0, 0.0));
+    assert!(near(wide.width(), first.width() + 120.0) && near(wide.height(), first.height()), "{first:?} -> {wide:?}");
+    let tall = drag(&mut h, "study:resize:bottom", egui::vec2(0.0, 80.0));
+    assert!(near(tall.height(), wide.height() + 80.0) && near(tall.width(), wide.width()), "{wide:?} -> {tall:?}");
+    let both = drag(&mut h, "study:resize:corner", egui::vec2(-30.0, 40.0));
+    assert!(near(both.width(), tall.width() + 30.0) && near(both.height(), tall.height() + 40.0), "{tall:?} -> {both:?}");
+
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.app.start("motion.study");
+    h.frames(4);
+    let again = scenario::rect_of("dialog:outer").unwrap();
+    assert!(near(again.width(), both.width()) && near(again.height(), both.height()), "{both:?} -> {again:?}");
+
+    for edge in ["study:resize:side", "study:resize:bottom"] {
+        h.step(&json!({"click":{"handle":edge}, "double":true})).unwrap();
+        h.frames(4);
+    }
+    let automatic = scenario::rect_of("dialog:outer").unwrap();
+    assert!(near(automatic.width(), first.width()) && near(automatic.height(), first.height()), "{first:?} -> {automatic:?}");
+}
+
 /// The Configurations card resizes by its edges and remembers it; a column's header divider sets
 /// that column's width, kept by its column so adding another column doesn't move it; and long
 /// headings get room for their names ([T-693](https://tickets.solidcraft.io/t/693)).

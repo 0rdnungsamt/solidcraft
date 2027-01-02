@@ -9795,6 +9795,10 @@ pub(crate) fn sync_feature_edit(app: &mut SolveApp) {
 const CONFIGURATIONS_SIZE: crate::card_resize::CardSize =
     crate::card_resize::CardSize { width: "sc_configurations_width", height: "sc_configurations_height", handle: "config" };
 
+/// Where the Motion Study card's dragged width and body height are kept (#46637).
+const MOTION_STUDY_SIZE: crate::card_resize::CardSize =
+    crate::card_resize::CardSize { width: "sc_motion_study_width", height: "sc_motion_study_height", handle: "study" };
+
 /// The width a dialog's card asks for: the managers' wider form, a study's table, Frame Member's
 /// corner rows, Equation Curve's formulas, or a card.
 pub(crate) fn card_width(d: &Dialog) -> f32 {
@@ -10216,8 +10220,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let label_grow = ctx.data(|data| data.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - card_width(&d)).max(0.0));
     let panel = crate::ui_kit::Panel::new(&heading, window_id, anchor, card_room, side, frame);
     let max_width = (edge.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
-    // The configuration table's card is resized by its edges, like the Parameters card (T-693).
-    let sized = matches!(d.kind, Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. })).then_some(CONFIGURATIONS_SIZE);
+    // The configuration table's card (T-693) and a motion study's (#46637) are resized by their
+    // edges, like the Parameters card.
+    let sized = match &d.kind {
+        Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. }) => Some(CONFIGURATIONS_SIZE),
+        Kind::Motion(crate::dialogs_motion::Mo::MotionStudy { .. }) => Some(MOTION_STUDY_SIZE),
+        _ => None,
+    };
     let body_height = if weld { Some(vp.height()) } else { sized.as_ref().and_then(|size| size.height(ctx)) };
     let panel = panel.body_height(body_height);
     let panel = if along_bottom {
@@ -10234,7 +10243,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         let base_width = card_width(&d);
         let room = vp.width() - t.space_24 - base_width - label_grow;
         let choice_grow = crate::plugin_menu::card_choice_growth(ctx, grow_key, base_width + label_grow, room.min(most));
-        let width = (base_width + label_grow + choice_grow).max(actions_width).min(max_width);
+        let chosen = sized.as_ref().and_then(|size| size.width(ctx));
+        let width = chosen.unwrap_or(base_width + label_grow + choice_grow).max(actions_width).min(max_width);
         crate::plugin_menu::note_card_grown(ctx, grow_key, width - base_width);
         panel.width(width).grow_label(grow_key, base_width)
     };
